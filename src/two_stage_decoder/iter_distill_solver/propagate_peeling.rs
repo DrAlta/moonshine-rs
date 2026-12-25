@@ -139,8 +139,7 @@ impl super::DistillerWorkspace {
                     let already = (0..MAX_CANDS).any(|s| {
                         let cand = self.active_cands[target][s];
                         cand.is_valid()
-                            && self.resolve_cand(cand, packets)[..sym_words]
-                                == derived[..sym_words]
+                            && self.resolve_cand(cand, packets)[..sym_words] == derived[..sym_words]
                     });
                     if already {
                         let _ = self.insert_or_reinforce_derived(
@@ -180,7 +179,6 @@ impl super::DistillerWorkspace {
             if progress {
                 continue;
             }
-
 
             // Step 2: Full GF(2) Gaussian Echelon Reduction on temporary `rem_coeff[0..cur_rows]`
             let mut pivot_row_for_col = [None::<usize>; MAX_K];

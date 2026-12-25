@@ -388,8 +388,7 @@ impl DistillerWorkspace {
                         self.rows[r].active
                             && self.rows[r].coeff.0[..mask_words]
                                 == packets[pkt_idx].coeff.0[..mask_words]
-                            && self.rows[r].data[..sym_words]
-                                == packets[pkt_idx].data[..sym_words]
+                            && self.rows[r].data[..sym_words] == packets[pkt_idx].data[..sym_words]
                     });
                     if !dup {
                         let target_slot = if self.row_count < self.rows.len() {
@@ -531,7 +530,7 @@ impl DistillerWorkspace {
                 pkt_rx_seq[row.src_pkt as usize] = cur_seq;
             }
         }
-   
+
         DistillOutcome::NeedMoreSymbols
     }
 
@@ -1048,8 +1047,7 @@ impl DistillerWorkspace {
                 let mut best_score: i32 = -1;
 
                 for p_idx in 0..pkt_count {
-                    if packets[p_idx].coeff.weight(mask_words) != 1
-                        || !packets[p_idx].coeff.test(b)
+                    if packets[p_idx].coeff.weight(mask_words) != 1 || !packets[p_idx].coeff.test(b)
                     {
                         continue;
                     }
@@ -1118,8 +1116,7 @@ impl DistillerWorkspace {
                                         let d0 = self.resolve_cand(c0, packets);
                                         let d1 = self.resolve_cand(c1, packets);
                                         if (0..sym_words).all(|w| {
-                                            (packets[p_idx].data[w] ^ d0[w] ^ d1[w])
-                                                == row.data[w]
+                                            (packets[p_idx].data[w] ^ d0[w] ^ d1[w]) == row.data[w]
                                         }) {
                                             score += 1;
                                             break 'combo_loop;

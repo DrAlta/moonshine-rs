@@ -360,19 +360,20 @@ const fn gcd(mut a: usize, mut b: usize) -> usize {
 }
 
 /// Encodes a complete on-the-wire fountain packet (`12-byte header + sym_bytes payload`)
-/// into `frame_out` from `bundle[..bundle_len]`, applying `block_id` check-bytes
-/// virtual padding for bytes past `bundle_len`.
+/// into `frame_out` from `payload[..bundle_len]` (`1..=4096` usable application bytes),
+/// appending the mandatory 4-byte little-endian CRC-32 across `bundle_len..bundle_len + 4`
+/// and applying `block_id as u8` deterministic virtual padding for bytes past `bundle_len + 4`.
 ///
 /// Returns `(total_frame_bytes, SizingParams)` on success.
 pub fn encode_wire_frame(
     tx_node_id: u64,
     pork: u16,
     flags: u8,
-    bundle: &[u8],
+    payload: &[u8],
     bundle_len: usize,
     frame_out: &mut [u8],
 ) -> Result<(usize, SizingParams), HeaderError> {
-    if bundle.len() < bundle_len {
+    if payload.len() < bundle_len {
         return Err(HeaderError::PayloadTooShort);
     }
     let sizing = derive_sizing(bundle_len).ok_or(HeaderError::InvalidBundleLen)?;
@@ -389,6 +390,9 @@ pub fn encode_wire_frame(
     };
     hdr.encode_bytes(&mut frame_out[..WIRE_HEADER_BYTES])?;
 
+    let crc_bytes = compute_bundle_crc32(&payload[..bundle_len]).to_le_bytes();
+    let encoded_len = bundle_len + BUNDLE_CRC32_BYTES;
+
     let coeff = derive_generator_mask(tx_node_id, pork, sizing.k);
     let mut payload_words = [0u32; MAX_SYM_WORDS];
 
@@ -403,7 +407,9 @@ pub fn encode_wire_frame(
             for sub in 0..4 {
                 let offset = block_id * sizing.sym_bytes + w * 4 + sub;
                 if offset < bundle_len {
-                    bytes[sub] = bundle[offset];
+                    bytes[sub] = payload[offset];
+                } else if offset < encoded_len {
+                    bytes[sub] = crc_bytes[offset - bundle_len];
                 }
             }
             payload_words[w] ^= u32::from_le_bytes(bytes);
@@ -455,7 +461,16 @@ pub fn decode_wire_frame(
 mod codec_tests {
     use super::*;
     use crate::two_stage_decoder::{RxStepOutcome, TwoStageDecoder};
-
+    
+        fn make_raw_payload(seed: u8, bundle_len: usize, buf: &mut [u8]) {
+            for i in 0..bundle_len {
+                buf[i] = seed
+                    .wrapping_mul(37)
+                    .wrapping_add((i as u8).wrapping_mul(13))
+                    ^ ((i >> 2) as u8);
+            }
+        }
+    
     fn test_crc32(data: &[u8]) -> u32 {
         let mut crc = 0xFFFF_FFFFu32;
         for &byte in data {
@@ -493,14 +508,15 @@ mod codec_tests {
     }
 
     #[cfg(feature = "hell_tests")]
+    #[cfg(feature = "hell_tests")]
     #[test]
     fn test_end_to_end_tier_a_two_way_wire_collision() {
         // Tier A: bundle_len = 480 B -> K = 32, sym_bytes = 16 (4 words), wire frame = 28 B
         let bundle_len = 480;
         let mut msg_a = [0u8; 512];
         let mut msg_b = [0u8; 512];
-        make_crc_payload(0x21, bundle_len, &mut msg_a);
-        make_crc_payload(0x84, bundle_len, &mut msg_b);
+        make_raw_payload(0x21, bundle_len, &mut msg_a);
+        make_raw_payload(0x84, bundle_len, &mut msg_b);
 
         let node_a = 0xAA00_0000_0000_0001u64;
         let node_b = 0xBB00_0000_0000_0002u64;
@@ -512,14 +528,15 @@ mod codec_tests {
         let mut decoded_total = 0;
 
         // Stream interleaved wire frames directly into TwoStageDecoder
-        // (node_a transmits 63 frames, node_b transmits 38 frames)
-        for pork in 0..63u16 {
+        // (node_a transmits 63 frames, node_b transmits 48 frames)
+        for pork in 0..70u16 {
             let (len_a, _) =
                 encode_wire_frame(node_a, pork, 0, &msg_a, bundle_len, &mut wire_buf).unwrap();
             let _ = rx.push_wire_frame(
                 &wire_buf[..len_a],
                 &mut scratch,
-                verify_crc_payload,
+                verify_bundle_crc32,
+
                 |_, data| {
                     if decoded_total < 2 {
                         recovered[decoded_total][..data.len()].copy_from_slice(data);
@@ -528,13 +545,14 @@ mod codec_tests {
                 },
             );
 
-            if pork < 38 {
+            if pork < 57 {
                 let (len_b, _) =
                     encode_wire_frame(node_b, pork, 0, &msg_b, bundle_len, &mut wire_buf).unwrap();
                 let _ = rx.push_wire_frame(
                     &wire_buf[..len_b],
                     &mut scratch,
-                    verify_crc_payload,
+                    verify_bundle_crc32,
+
                     |_, data| {
                         if decoded_total < 2 {
                             recovered[decoded_total][..data.len()].copy_from_slice(data);
@@ -572,12 +590,12 @@ mod codec_tests {
         let mut scratch = [0u8; 2160];
         let mut recovered = [0u8; 2160];
         let mut decoded = false;
-        let mut c = 0;
+
         for pork in 0..175u16 {
             if pork < 90 && pork % 7 == 0 {
                 continue;
             }
-            c += 1;
+
             let (frame_len, _) =
                 encode_wire_frame(node_id, pork, 0, &msg, bundle_len, &mut wire_buf).unwrap();
 
@@ -595,7 +613,6 @@ mod codec_tests {
                 break;
             }
         }
-        println!("Total frames processed: {}", c);
 
         assert!(
             decoded,

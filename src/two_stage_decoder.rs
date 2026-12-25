@@ -2,19 +2,19 @@
  Implementation Overview: Zero-Heap Two-Stage Iterative Distillation Decoder in Rust
  Implementation Architecture
  The decoder is implemented as a standalone, zero-heap #[no_std] Rust library designed for resource-constrained microcontrollers (such as ARM Cortex-M33 and RISC-V embedded targets). All state is statically allocated at compile time, requiring ~21 KB for the shared solver workspace and ~13 KB per concurrent length bucket, with zero dynamic memory allocation or operating-system dependencies.
- 
+
  Wire Framing & Two-Tier Register Alignment (packet_header.rs)
- 
+
  • 12-Byte (3 × u32) Wire Header: Encodes a 64-bit hop-local tx_node_id, a 12-bit bundle_len (1..=4096 bytes), a 12-bit packet nonce (pork), a 1-bit control flag, and an 89-bit CRC-7 (x^7 + x^3 + 1), keeping the following symbol payload strictly 32-bit aligned for zero-copy u32 XOR operations.
  • Two-Tier Block & Symbol Sizing Grid: Maps bundle_len deterministically to register-aligned source block counts—Tier A (1..=1024 B, K = 32) using a single 32-bit generator mask and power-of-two symbol widths (4..=32 B), and Tier B (1025..=4096 B, K = 90) using a 96-bit ([u32; 3]) mask and 4-byte aligned symbols (12..=48 B).
  • Stateless Mask Derivation: For pork < K, a bijective affine permutation (pork * stride + offset) mod K guarantees duplicate-free systematic block coverage; for pork >= K, a SplitMix64 PRNG seeded by (tx_node_id, pork) generates K-scaled sparse fountain masks.
- 
+
  Two-Stage Decoder Pipeline (two_stage_decoder.rs & iter_distill_solver/)
- 
+
  • Length-Bucket Routing & Coverage Pre-Filtering: Incoming frames passing CRC-7 are routed to a matching LengthBucket (MAX_POOL = 192 packets). Each bucket maintains a cumulative bitwise union_mask and cohort-refreshed packet sequence counters (pkt_rx_seq), invoking Stage 2 only once at least K + 2 packets have arrived and all non-padded data blocks are covered.
  • Stage 1 — Iterative Syndrome Peeler: Scans newly arrived packets for 2-packet duplicate matches and 3-packet \(\mathbb{F}_{2}\) triangle cycles (coeff_a ^ coeff_b ^ coeff_c == 0). Zero payload syndromes mark participating packets clean and refresh their cohort timestamps; non-zero syndromes corroborated across multiple cycles repair RF payload bit flips in place before algebraic solving.
  • Stage 2 — Zero-Copy Capture & SIC Distiller: Stores lightweight CandRef pointers (2 × K active slots) referencing payloads directly in the reception buffer (pool_idx < 192) or a compact 64-entry derived scratch buffer (pool_idx >= 192), eliminating symbol duplication. Reduced-row \(\mathbb{F}_{2}\) peeling, local Gauss-Jordan elimination, and parity-scored reception-buffer shuffling isolate the dominant stream, verify deterministic block padding and the inner CRC-32, and purge all explained packets via algebraic re-encoding (purge_solved_message) so colliding bundles distill sequentially.
- 
+
 */
 mod iter_distill_solver;
 use crate::packet_header::{HeaderError, PacketHeader, SizingParams, decode_wire_frame};
@@ -124,12 +124,57 @@ impl CoeffMask96 {
 
     #[inline]
     pub fn first_set(&self, words: usize) -> Option<usize> {
-        for w in 0..words {
-            if self.0[w] != 0 {
-                return Some((w << 5) + self.0[w].trailing_zeros() as usize);
+        for (i, &w) in self.0[..words].iter().enumerate() {
+            if w != 0 {
+                return Some(i * 32 + w.trailing_zeros() as usize);
             }
         }
         None
+    }
+
+    /// Returns `true` if at least one bit in `0..prefix_bits` is set (`1`).
+    /// Used to reject pure-padding packets whose generator mask covers only
+    /// trailing deterministically padded blocks (`full_data_blocks..MAX_K`).
+    #[inline]
+    pub fn intersects_prefix(&self, prefix_bits: usize) -> bool {
+        let clamped = prefix_bits.min(MAX_K);
+        let full_words = clamped >> 5;
+        let rem_bits = clamped & 31;
+
+        for w in 0..full_words {
+            if self.0[w] != 0 {
+                return true;
+            }
+        }
+        if rem_bits > 0 {
+            let mask = (1u32 << rem_bits) - 1;
+            if (self.0[full_words] & mask) != 0 {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Returns `true` if every bit in `0..prefix_bits` is set (`1`).
+    /// Used by `LengthBucket::covers_all_data_blocks` to check full data coverage.
+    #[inline]
+    pub fn covers_prefix(&self, prefix_bits: usize) -> bool {
+        let clamped = prefix_bits.min(MAX_K);
+        let full_words = clamped >> 5;
+        let rem_bits = clamped & 31;
+
+        for w in 0..full_words {
+            if self.0[w] != u32::MAX {
+                return false;
+            }
+        }
+        if rem_bits > 0 {
+            let mask = (1u32 << rem_bits) - 1;
+            if (self.0[full_words] & mask) != mask {
+                return false;
+            }
+        }
+        true
     }
 }
 
@@ -242,25 +287,11 @@ impl LengthBucket {
     /// known and do not require incoming packet coverage.
     #[inline]
     pub fn covers_all_data_blocks(&self) -> bool {
-        let full_data_blocks =
-            (self.bundle_len as usize + self.sizing.sym_bytes - 1) / self.sizing.sym_bytes;
-        let full_words = full_data_blocks >> 5;
-        let rem_bits = full_data_blocks & 31;
-
-        for w in 0..full_words {
-            if self.union_mask.0[w] != u32::MAX {
-                return false;
+        let encoded_len = (self.bundle_len as usize) + crate::packet_header::BUNDLE_CRC32_BYTES;
+        let full_data_blocks = (encoded_len + self.sizing.sym_bytes - 1) / self.sizing.sym_bytes;
+        self.union_mask.covers_prefix(full_data_blocks)
             }
-        }
-        if rem_bits > 0 {
-            let expected_mask = (1u32 << rem_bits) - 1;
-            if (self.union_mask.0[full_words] & expected_mask) != expected_mask {
-                return false;
-            }
-        }
-        true
     }
-}
 
 /// Unified Two-Stage Receiver Pipeline (`#[no_std]`, zero heap):
 /// 1. **Stage 1 (`syndrome_peel`):** Detects and corrects RF bit flips in-place using GF(2)
@@ -396,8 +427,8 @@ impl TwoStageDecoder {
             }
 
             for j in (i + 1)..last {
-                let closes_cycle = (0..mask_words)
-                    .all(|w| pair_coeff.0[w] == bucket.packets[j].coeff.0[w]);
+                let closes_cycle =
+                    (0..mask_words).all(|w| pair_coeff.0[w] == bucket.packets[j].coeff.0[w]);
                 if !closes_cycle {
                     continue;
                 }
@@ -426,8 +457,7 @@ impl TwoStageDecoder {
                             continue;
                         }
                         if suspect_hits[idx] == 0 {
-                            candidate_syndrome[idx][..sym_words]
-                                .copy_from_slice(&syn[..sym_words]);
+                            candidate_syndrome[idx][..sym_words].copy_from_slice(&syn[..sym_words]);
                             suspect_hits[idx] = 1;
                         } else if candidate_syndrome[idx][..sym_words] == syn[..sym_words] {
                             suspect_hits[idx] = suspect_hits[idx].saturating_add(1);
@@ -480,6 +510,18 @@ impl TwoStageDecoder {
             Err(e) => return RxStepOutcome::DroppedBadHeader(e),
         };
 
+        let payload_len = hdr.bundle_len as usize;
+        let encoded_len = payload_len + crate::packet_header::BUNDLE_CRC32_BYTES;
+        let full_data_blocks = (encoded_len + sizing.sym_bytes - 1) / sizing.sym_bytes;
+        if !pkt.coeff.intersects_prefix(full_data_blocks) {
+    return RxStepOutcome::Buffered {
+        bundle_len: hdr.bundle_len,
+        buffered_packets: 0,
+        repaired_packets: 0,
+    };
+}
+
+
         self.rx_tick = self.rx_tick.wrapping_add(1);
         let tick = self.rx_tick;
 
@@ -511,7 +553,6 @@ impl TwoStageDecoder {
         // Stage 2: Pre-check `pkt_count >= K + 2`, modulo-4 cadence, AND full bitmask union coverage
         // before running Capture + SIC distillation.
         let mut decoded_count = 0usize;
-        let bundle_len = hdr.bundle_len as usize;
 
         while bucket.pkt_count >= sizing.k + 2
             && (bucket.pkt_count & 3) == 0
@@ -524,36 +565,30 @@ impl TwoStageDecoder {
                 bucket.pkt_count,
                 sizing.k,
                 sizing.sym_words,
-                bundle_len,
+                encoded_len,
                 scratch_out,
                 &verify_inner_crc,
             ) {
-                DistillOutcome::DistilledOne {
-                    new_len,
-                    bytes_written,
-                } => {
+                DistillOutcome::DistilledOne { new_len, .. } => {
                     bucket.pkt_count = new_len;
                     bucket.verified_clean = BitMask192::empty();
-
-                    // Recompute `union_mask` over the remaining unpurged packets
-                    // before the `while` condition checks whether another bundle can solve
+        
                     bucket.union_mask = CoeffMask96::empty();
                     for i in 0..new_len {
                         for mw in 0..mask_words {
                             bucket.union_mask.0[mw] |= bucket.packets[i].coeff.0[mw];
                         }
                     }
-
+        
                     decoded_count += 1;
-                    on_bundle_decoded(&hdr, &scratch_out[..bytes_written]);
+                    on_bundle_decoded(&hdr, &scratch_out[..payload_len]);
                 }
                 DistillOutcome::NeedMoreSymbols | DistillOutcome::InvalidParams => {
                     break;
                 }
             }
         }
-
-        let remaining = bucket.pkt_count;
+                let remaining = bucket.pkt_count;
         if remaining == 0 {
             bucket.reset();
         }
@@ -578,50 +613,127 @@ impl TwoStageDecoder {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::packet_header::{WIRE_HEADER_BYTES, encode_wire_frame};
+    use crate::packet_header::{WIRE_HEADER_BYTES, encode_wire_frame, verify_bundle_crc32};
+    #[test]
+    fn test_cohort_aging_evicts_orphan_burst_under_continuous_traffic() {
+        let mut rx = TwoStageDecoder::default();
+        let bundle_len = 64; // Tier A: K = 32 -> max_pkt_age = 3 * 32 = 96 arrivals
+        let mut wire = [0u8; 32];
+        let mut scratch = [0u8; 128];
 
-    fn test_crc32(data: &[u8]) -> u32 {
-        let mut crc = 0xFFFF_FFFFu32;
-        for &byte in data {
-            crc ^= byte as u32;
-            for _ in 0..8 {
-                if (crc & 1) != 0 {
-                    crc = (crc >> 1) ^ 0xEDB8_8320;
-                } else {
-                    crc >>= 1;
+        let fill_raw = |seed: u8, buf: &mut [u8]| {
+            for i in 0..bundle_len {
+                buf[i] = seed
+                    .wrapping_mul(37)
+                    .wrapping_add((i as u8).wrapping_mul(13))
+                    ^ ((i >> 2) as u8);
+            }
+        };
+
+        // 1. Inject 10 packets from a dead/abandoned burst (`dead_node`) that never finishes.
+        //    For bundle_len = 64 (encoded_len = 68 -> 17 data blocks out of 32), 3 of these 10
+        //    systematic packets cover only trailing padding blocks (17..31) and are filtered out,
+        //    leaving 7 active orphan packets in the bucket.
+        let mut dead_msg = [0u8; 128];
+        fill_raw(0xEE, &mut dead_msg);
+        let dead_node = 0xDEAD_0000_0000_0001u64;
+
+        for pork in 0..10u16 {
+            let (len, _) =
+                encode_wire_frame(dead_node, pork, 0, &dead_msg, bundle_len, &mut wire).unwrap();
+            let res = rx.push_wire_frame(
+                &wire[..len],
+                &mut scratch,
+                verify_bundle_crc32,
+
+                |_, _| {
+                    panic!("Dead partial burst must not decode");
+                },
+            );
+            assert!(matches!(res, RxStepOutcome::Buffered { .. }));
+        }
+
+        let b_idx = rx
+            .buckets
+            .iter()
+            .position(|b| b.active && b.bundle_len as usize == bundle_len)
+            .expect("Expected active bucket for bundle_len = 64");
+        assert_eq!(rx.buckets[b_idx].pkt_count, 7);
+
+        // 2. Stream 4 sequential valid bundles (~34 buffered packets each > 96 max_pkt_age)
+        //    through the exact same `bundle_len = 64` bucket so `last_rx_tick` stays fresh.
+        let mut expected_msgs = [[0u8; 128]; 4];
+        for msg_idx in 0..4usize {
+            fill_raw(0x10 + (msg_idx as u8), &mut expected_msgs[msg_idx]);
+        }
+
+        let mut recovered = [[0u8; 128]; 4];
+        let mut decoded_bundles = 0usize;
+
+        for msg_idx in 0..4usize {
+            let live_node = 0x1111_0000_0000_0000u64 + (msg_idx as u64);
+
+            for pork in 0..64u16 {
+                let (len, _) = encode_wire_frame(
+                    live_node,
+                    pork,
+                    0,
+                    &expected_msgs[msg_idx],
+                    bundle_len,
+                    &mut wire,
+                )
+                .unwrap();
+                let res = rx.push_wire_frame(
+                    &wire[..len],
+                    &mut scratch,
+                    verify_bundle_crc32,
+
+                    |_, data| {
+                        if decoded_bundles < 4 {
+                            recovered[decoded_bundles][..data.len()].copy_from_slice(data);
+                        }
+                        decoded_bundles += 1;
+                    },
+                );
+                if matches!(res, RxStepOutcome::DecodedBundles { .. }) {
+                    break;
                 }
             }
         }
-        !crc
-    }
 
-    fn make_bundle(seed: u8, total_len: usize, buf: &mut [u8]) {
-        let body_len = total_len - 4;
-        for i in 0..body_len {
-            buf[i] = seed
-                .wrapping_mul(37)
-                .wrapping_add((i as u8).wrapping_mul(13))
-                ^ ((i >> 2) as u8);
+        assert_eq!(
+            decoded_bundles, 4,
+            "All 4 valid bundles must decode cleanly"
+        );
+        for m in 0..4 {
+            let found =
+                (0..4).any(|r| recovered[r][..bundle_len] == expected_msgs[m][..bundle_len]);
+            assert!(found, "Valid bundle {m} was not recovered");
         }
-        let crc = test_crc32(&buf[..body_len]).to_le_bytes();
-        buf[body_len..total_len].copy_from_slice(&crc);
-    }
 
-    fn verify_crc(data: &[u8]) -> bool {
-        if data.len() < 4 {
-            return false;
-        }
-        let body_len = data.len() - 4;
-        let expected = u32::from_le_bytes(data[body_len..].try_into().unwrap());
-        test_crc32(&data[..body_len]) == expected
+        // 3. After >96 subsequent packets have arrived in the bucket, all 7 dead orphan
+        //    packets must have been evicted and the bucket reset to inactive (`pkt_count == 0`).
+        assert_eq!(
+            rx.buckets[b_idx].pkt_count, 0,
+            "All stranded orphan packets must be evicted once cohort age exceeds 3 * K"
+        );
+        assert!(
+            !rx.buckets[b_idx].active,
+            "Bucket must reset to inactive once all valid bundles decode and orphans expire"
+        );
     }
 
     #[test]
     fn test_stage1_rf_bitflip_repair_and_stage2_decode() {
         let mut rx = TwoStageDecoder::default();
-        let bundle_len = 64; // Tier A: K = 32, sym_bytes = 4 (1 word), wire frame = 16 B
+        let bundle_len = 64; // Tier A: K = 32, sym_bytes = 4 (1 word), encoded_len = 68 B (17 data blocks)
         let mut msg = [0u8; 128];
-        make_bundle(0x47, bundle_len, &mut msg);
+        for i in 0..bundle_len {
+            msg[i] = 0x47u8
+                .wrapping_mul(37)
+                .wrapping_add((i as u8).wrapping_mul(13))
+                ^ ((i >> 2) as u8);
+        }
 
         let node_id = 0x1122_3344_5566_7788u64;
         let mut wire = [0u8; 32];
@@ -629,28 +741,46 @@ mod tests {
         let mut recovered = [0u8; 128];
         let mut got_msg = false;
 
-        // Send all 32 systematic packets, but corrupt `pork = 5` with an RF payload bit-flip
+        // Send all 32 systematic packets, but corrupt `pork = 5` with an RF payload bit-flip.
+        // Note: `pork = 5` maps to block `(5 * stride + offset) % 32`. Ensure we corrupt a
+        // packet whose block index is within the 17 active data blocks (`0..17`).
+        let mut corrupted_pork = None;
         for pork in 0..32u16 {
             let (len, _) =
                 encode_wire_frame(node_id, pork, 0, &msg, bundle_len, &mut wire).unwrap();
-            if pork == 5 {
+            let (_, _, pkt) = crate::packet_header::decode_wire_frame(&wire[..len]).unwrap();
+            if corrupted_pork.is_none() && pkt.coeff.intersects_prefix(17) {
                 wire[WIRE_HEADER_BYTES + 1] ^= 0xA5; // inject multi-bit RF flip inside payload byte 1
+                corrupted_pork = Some(pork);
             }
-            let _ = rx.push_wire_frame(&wire[..len], &mut scratch, verify_crc, |_, data| {
-                recovered[..data.len()].copy_from_slice(data);
-                got_msg = true;
-            });
-        }
+            let _ = rx.push_wire_frame(
+                &wire[..len],
+                &mut scratch,
+                verify_bundle_crc32,
 
-        // Send coded parity packets (`pork = 32..48`) that close GF(2) cycles
-        // over the corrupted `pork = 5` block so Stage 1 repairs it in-place
-        for pork in 32..48u16 {
+                |_, data| {
+                    recovered[..data.len()].copy_from_slice(data);
+                    got_msg = true;
+                },
+            );
+        }
+        assert!(corrupted_pork.is_some());
+
+        // Send coded parity packets (`pork = 32..96`) so enough non-padding packets arrive
+        // to close >= 2 GF(2) triangle cycles over the corrupted block and trigger Stage 1 repair.
+        for pork in 32..96u16 {
             let (len, _) =
                 encode_wire_frame(node_id, pork, 0, &msg, bundle_len, &mut wire).unwrap();
-            let res = rx.push_wire_frame(&wire[..len], &mut scratch, verify_crc, |_, data| {
-                recovered[..data.len()].copy_from_slice(data);
-                got_msg = true;
-            });
+            let res = rx.push_wire_frame(
+                &wire[..len],
+                &mut scratch,
+                verify_bundle_crc32,
+
+                |_, data| {
+                    recovered[..data.len()].copy_from_slice(data);
+                    got_msg = true;
+                },
+            );
             if matches!(res, RxStepOutcome::DecodedBundles { .. }) {
                 break;
             }
@@ -662,4 +792,5 @@ mod tests {
         );
         assert_eq!(&recovered[..bundle_len], &msg[..bundle_len]);
     }
+
 }
