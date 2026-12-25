@@ -12,7 +12,7 @@ pub const MAX_CANDS: usize = 2;
 /// Maximum derived / virtual-padding symbols stored in `derived_buf`.
 /// Indices `0..MAX_POOL` (`0..192`) reference `packets` directly;
 /// indices `192..256` reference `derived_buf[idx - 192]`.
-pub const MAX_DERIVED_SLOTS: usize = 64;
+pub const MAX_DERIVED_SLOTS: usize = 63;
 const DERIVED_BASE: u8 = MAX_POOL as u8;
 
 /// Maximum active GF(2) parity rows tracked per distillation pass.
@@ -287,6 +287,8 @@ impl DistillerWorkspace {
     pub fn distill_step<F>(
         &mut self,
         packets: &mut [RawPacket; MAX_POOL],
+        pkt_rx_seq: &mut [u16; MAX_POOL],
+        cur_seq: u16,
         pkt_count: usize,
         k: usize,
         sym_words: usize,
@@ -429,6 +431,7 @@ impl DistillerWorkspace {
                 {
                     let new_len = Self::purge_solved_message(
                         packets,
+                        pkt_rx_seq,
                         pkt_count,
                         k,
                         sym_words,
@@ -482,6 +485,7 @@ impl DistillerWorkspace {
             {
                 let new_len = Self::purge_solved_message(
                     packets,
+                    pkt_rx_seq,
                     pkt_count,
                     k,
                     sym_words,
@@ -497,6 +501,30 @@ impl DistillerWorkspace {
             now_pile = next_later_pile;
         }
 
+        // Refresh cohort arrival sequence for packets actively participating in
+        // candidate slots or active parity rows so live bursts never expire mid-decode.
+        for b in 0..full_data_blocks {
+            for s in 0..MAX_CANDS {
+                let cref = self.active_cands[b][s];
+                if cref.is_valid() && (cref.pool_idx as usize) < pkt_count {
+                    pkt_rx_seq[cref.pool_idx as usize] = cur_seq;
+                }
+            }
+        }
+        for r_idx in 0..self.row_count {
+            let row = &self.rows[r_idx];
+            if !row.active {
+                continue;
+            }
+            let touches_active = (0..full_data_blocks).any(|b| {
+                row.coeff.test(b)
+                    && (self.active_cands[b][0].is_valid() || self.active_cands[b][1].is_valid())
+            });
+            if touches_active && (row.src_pkt as usize) < pkt_count {
+                pkt_rx_seq[row.src_pkt as usize] = cur_seq;
+            }
+        }
+   
         DistillOutcome::NeedMoreSymbols
     }
 
@@ -839,6 +867,7 @@ impl DistillerWorkspace {
     /// Successive Interference Cancellation (SIC) Re-Encode Purge.
     pub fn purge_solved_message(
         packets: &mut [RawPacket; MAX_POOL],
+        pkt_rx_seq: &mut [u16; MAX_POOL],
         pkt_count: usize,
         k: usize,
         sym_words: usize,
@@ -877,6 +906,7 @@ impl DistillerWorkspace {
             if is_explained {
                 len -= 1;
                 packets[i] = packets[len];
+                pkt_rx_seq[i] = pkt_rx_seq[len];
             } else {
                 i += 1;
             }

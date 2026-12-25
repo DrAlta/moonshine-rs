@@ -40,8 +40,8 @@ fn verify_bundle_crc(data: &[u8]) -> bool {
     crc32(&data[..body_len]) == expected
 }
 
-/// Encodes a single `RawPacket` from `bundle[..bundle_len]` using `coeff` and `block_id mod 16`
-/// padding nibbles for bytes beyond `bundle_len`.
+/// Encodes a single `RawPacket` from `bundle[..bundle_len]` using `coeff` and `block_id`
+/// padding bytes for bytes beyond `bundle_len`.
 fn encode_packet(
     bundle: &[u8],
     bundle_len: usize,
@@ -163,6 +163,8 @@ fn test_single_bundle_with_virtual_padding() {
     let mut out_buf = [0u8; 128];
     let res = ws.distill_step(
         &mut pool,
+        &mut [0u16; MAX_POOL],
+        0,
         pkt_count,
         k,
         sym_words,
@@ -217,6 +219,8 @@ fn test_two_colliding_bundles_interleaved() {
     for slot in 0..2 {
         match ws.distill_step(
             &mut pool,
+            &mut [0u16; MAX_POOL],
+            0,
             pool_len,
             k,
             sym_words,
@@ -356,6 +360,8 @@ fn test_stranded_partial_burst_eviction() {
     let mut out_buf = [0u8; 96];
     let res = ws.distill_step(
         &mut pool,
+        &mut [0u16; MAX_POOL],
+        0,
         pool_len,
         k,
         sym_words,
@@ -416,6 +422,8 @@ fn test_colliding_bundles_with_shared_blocks() {
     for slot in 0..2 {
         match ws.distill_step(
             &mut pool,
+            &mut [0u16; MAX_POOL],
+            0,
             pool_len,
             k,
             sym_words,
@@ -459,6 +467,8 @@ fn test_incomplete_pool_returns_need_more_symbols() {
     let mut out_buf = [0u8; 128];
     let res = ws.distill_step(
         &mut pool,
+        &mut [0u16; MAX_POOL],
+        0,
         3,
         k,
         sym_words,

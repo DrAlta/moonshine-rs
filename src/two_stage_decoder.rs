@@ -1,3 +1,21 @@
+/*!
+ Implementation Overview: Zero-Heap Two-Stage Iterative Distillation Decoder in Rust
+ Implementation Architecture
+ The decoder is implemented as a standalone, zero-heap #[no_std] Rust library designed for resource-constrained microcontrollers (such as ARM Cortex-M33 and RISC-V embedded targets). All state is statically allocated at compile time, requiring ~21 KB for the shared solver workspace and ~13 KB per concurrent length bucket, with zero dynamic memory allocation or operating-system dependencies.
+ 
+ Wire Framing & Two-Tier Register Alignment (packet_header.rs)
+ 
+ • 12-Byte (3 × u32) Wire Header: Encodes a 64-bit hop-local tx_node_id, a 12-bit bundle_len (1..=4096 bytes), a 12-bit packet nonce (pork), a 1-bit control flag, and an 89-bit CRC-7 (x^7 + x^3 + 1), keeping the following symbol payload strictly 32-bit aligned for zero-copy u32 XOR operations.
+ • Two-Tier Block & Symbol Sizing Grid: Maps bundle_len deterministically to register-aligned source block counts—Tier A (1..=1024 B, K = 32) using a single 32-bit generator mask and power-of-two symbol widths (4..=32 B), and Tier B (1025..=4096 B, K = 90) using a 96-bit ([u32; 3]) mask and 4-byte aligned symbols (12..=48 B).
+ • Stateless Mask Derivation: For pork < K, a bijective affine permutation (pork * stride + offset) mod K guarantees duplicate-free systematic block coverage; for pork >= K, a SplitMix64 PRNG seeded by (tx_node_id, pork) generates K-scaled sparse fountain masks.
+ 
+ Two-Stage Decoder Pipeline (two_stage_decoder.rs & iter_distill_solver/)
+ 
+ • Length-Bucket Routing & Coverage Pre-Filtering: Incoming frames passing CRC-7 are routed to a matching LengthBucket (MAX_POOL = 192 packets). Each bucket maintains a cumulative bitwise union_mask and cohort-refreshed packet sequence counters (pkt_rx_seq), invoking Stage 2 only once at least K + 2 packets have arrived and all non-padded data blocks are covered.
+ • Stage 1 — Iterative Syndrome Peeler: Scans newly arrived packets for 2-packet duplicate matches and 3-packet \(\mathbb{F}_{2}\) triangle cycles (coeff_a ^ coeff_b ^ coeff_c == 0). Zero payload syndromes mark participating packets clean and refresh their cohort timestamps; non-zero syndromes corroborated across multiple cycles repair RF payload bit flips in place before algebraic solving.
+ • Stage 2 — Zero-Copy Capture & SIC Distiller: Stores lightweight CandRef pointers (2 × K active slots) referencing payloads directly in the reception buffer (pool_idx < 192) or a compact 64-entry derived scratch buffer (pool_idx >= 192), eliminating symbol duplication. Reduced-row \(\mathbb{F}_{2}\) peeling, local Gauss-Jordan elimination, and parity-scored reception-buffer shuffling isolate the dominant stream, verify deterministic block padding and the inner CRC-32, and purge all explained packets via algebraic re-encoding (purge_solved_message) so colliding bundles distill sequentially.
+ 
+*/
 mod iter_distill_solver;
 use crate::packet_header::{HeaderError, PacketHeader, SizingParams, decode_wire_frame};
 use iter_distill_solver::{DistillOutcome, DistillerWorkspace};
@@ -143,13 +161,13 @@ pub struct LengthBucket {
     pub bundle_len: u16,
     pub sizing: SizingParams,
     pub packets: [RawPacket; MAX_POOL],
+    /// Bucket-local arrival sequence number per packet (`bucket_rx_seq`).
+    /// Refreshed whenever a packet participates in an active parity chain or candidate.
+    pub pkt_rx_seq: [u16; MAX_POOL],
+    pub bucket_rx_seq: u16,
     pub pkt_count: usize,
-    /// Bitwise OR of all active packets' `coeff` masks in this bucket.
-    /// If any data block `0..full_data_blocks` is 0 here, a full decode is impossible.
     pub union_mask: CoeffMask96,
-    /// Bitmask of packets already verified clean (`syndrome == 0`) or repaired in Stage 1.
     pub verified_clean: BitMask192,
-    /// Monotonic age tick for LRU bucket eviction if all `MAX_BUCKETS` slots are busy.
     pub last_rx_tick: u32,
 }
 
@@ -165,10 +183,55 @@ impl Default for LengthBucket {
                 sym_bytes: 4,
             },
             packets: [RawPacket::default(); MAX_POOL],
+            pkt_rx_seq: [0; MAX_POOL],
+            bucket_rx_seq: 0,
             pkt_count: 0,
             verified_clean: BitMask192::empty(),
             last_rx_tick: 0,
         }
+    }
+}
+
+impl LengthBucket {
+    pub fn reset(&mut self) {
+        self.union_mask = CoeffMask96::empty();
+        self.active = false;
+        self.bundle_len = 0;
+        self.pkt_rx_seq = [0; MAX_POOL];
+        self.bucket_rx_seq = 0;
+        self.pkt_count = 0;
+        self.verified_clean = BitMask192::empty();
+        self.last_rx_tick = 0;
+    }
+
+    /// Sweeps orphan packets whose cohort sequence age exceeds `max_age`
+    /// (`cur_seq.wrapping_sub(pkt_rx_seq[i]) > max_age`) and rebuilds `union_mask`.
+    pub fn evict_expired_packets(&mut self, cur_seq: u16, max_age: u16) -> usize {
+        let mut i = 0;
+        let mut evicted = 0;
+        while i < self.pkt_count {
+            if cur_seq.wrapping_sub(self.pkt_rx_seq[i]) > max_age {
+                self.pkt_count -= 1;
+                self.packets[i] = self.packets[self.pkt_count];
+                self.pkt_rx_seq[i] = self.pkt_rx_seq[self.pkt_count];
+                evicted += 1;
+            } else {
+                i += 1;
+            }
+        }
+
+        if evicted > 0 {
+            self.verified_clean = BitMask192::empty();
+            let mask_words = (self.sizing.k + 31) >> 5;
+            self.union_mask = CoeffMask96::empty();
+            for idx in 0..self.pkt_count {
+                for mw in 0..mask_words {
+                    self.union_mask.0[mw] |= self.packets[idx].coeff.0[mw];
+                }
+            }
+        }
+
+        evicted
     }
 }
 
@@ -196,14 +259,6 @@ impl LengthBucket {
             }
         }
         true
-    }
-    pub fn reset(&mut self) {
-        self.union_mask = CoeffMask96::empty();
-        self.active = false;
-        self.bundle_len = 0;
-        self.pkt_count = 0;
-        self.verified_clean = BitMask192::empty();
-        self.last_rx_tick = 0;
     }
 }
 
@@ -284,6 +339,7 @@ impl TwoStageDecoder {
         let mask_words = (bucket.sizing.k + 31) >> 5;
         let sym_words = bucket.sizing.sym_words;
         let last = n - 1;
+        let cur_seq = bucket.bucket_rx_seq;
         let mut repaired = 0usize;
 
         let mut suspect_hits = [0u8; MAX_POOL];
@@ -310,6 +366,8 @@ impl TwoStageDecoder {
             if is_zero {
                 bucket.verified_clean.set(i);
                 bucket.verified_clean.set(last);
+                bucket.pkt_rx_seq[i] = cur_seq;
+                bucket.pkt_rx_seq[last] = cur_seq;
             } else {
                 for &idx in &[i, last] {
                     if bucket.verified_clean.test(idx) {
@@ -338,8 +396,8 @@ impl TwoStageDecoder {
             }
 
             for j in (i + 1)..last {
-                let closes_cycle =
-                    (0..mask_words).all(|w| pair_coeff.0[w] == bucket.packets[j].coeff.0[w]);
+                let closes_cycle = (0..mask_words)
+                    .all(|w| pair_coeff.0[w] == bucket.packets[j].coeff.0[w]);
                 if !closes_cycle {
                     continue;
                 }
@@ -359,13 +417,17 @@ impl TwoStageDecoder {
                     bucket.verified_clean.set(i);
                     bucket.verified_clean.set(j);
                     bucket.verified_clean.set(last);
+                    bucket.pkt_rx_seq[i] = cur_seq;
+                    bucket.pkt_rx_seq[j] = cur_seq;
+                    bucket.pkt_rx_seq[last] = cur_seq;
                 } else {
                     for &idx in &[i, j, last] {
                         if bucket.verified_clean.test(idx) {
                             continue;
                         }
                         if suspect_hits[idx] == 0 {
-                            candidate_syndrome[idx][..sym_words].copy_from_slice(&syn[..sym_words]);
+                            candidate_syndrome[idx][..sym_words]
+                                .copy_from_slice(&syn[..sym_words]);
                             suspect_hits[idx] = 1;
                         } else if candidate_syndrome[idx][..sym_words] == syn[..sym_words] {
                             suspect_hits[idx] = suspect_hits[idx].saturating_add(1);
@@ -387,6 +449,7 @@ impl TwoStageDecoder {
                     bucket.packets[idx].data[w] ^= candidate_syndrome[idx][w];
                 }
                 bucket.verified_clean.set(idx);
+                bucket.pkt_rx_seq[idx] = cur_seq;
                 repaired += 1;
             }
         }
@@ -396,10 +459,11 @@ impl TwoStageDecoder {
 
     /// Processes an incoming raw RF wire frame end-to-end:
     /// 1. Validates the 12-byte header & CRC-7 (`decode_wire_frame`).
-    /// 2. Appends the packet to its `bundle_len` bucket.
-    /// 3. Runs Stage 1 (`syndrome_peel_bucket`) to correct any RF bit flips in-place.
-    /// 4. Runs Stage 2 (`DistillerWorkspace::distill_step`) in a SIC loop to extract
-    ///    and CRC-validate all solvable bundles, invoking `on_bundle_decoded(&[u8])` for each.
+    /// 2. Sweeps expired orphan packets (`cur_seq - pkt_rx_seq[i] > 3 * K`) from the target bucket.
+    /// 3. Appends the packet to its `bundle_len` bucket and updates `union_mask`.
+    /// 4. Runs Stage 1 (`syndrome_peel_bucket`) to correct any RF bit flips in-place and refresh cohort sequences.
+    /// 5. Runs Stage 2 (`DistillerWorkspace::distill_step`) in a SIC loop to extract
+    ///    and CRC-validate all solvable bundles, invoking `on_bundle_decoded` for each.
     pub fn push_wire_frame<V, H>(
         &mut self,
         frame: &[u8],
@@ -423,20 +487,28 @@ impl TwoStageDecoder {
         let bucket = &mut self.buckets[b_idx];
         bucket.last_rx_tick = tick;
 
+        // Advance bucket-local packet arrival counter and sweep expired orphan cohorts
+        bucket.bucket_rx_seq = bucket.bucket_rx_seq.wrapping_add(1);
+        let cur_seq = bucket.bucket_rx_seq;
+        let max_pkt_age = (sizing.k as u16) * 3;
+        bucket.evict_expired_packets(cur_seq, max_pkt_age);
+
         if bucket.pkt_count >= MAX_POOL {
             return RxStepOutcome::DroppedPoolFull;
         }
+
         let mask_words = (sizing.k + 31) >> 5;
         for mw in 0..mask_words {
             bucket.union_mask.0[mw] |= pkt.coeff.0[mw];
         }
         bucket.packets[bucket.pkt_count] = pkt;
+        bucket.pkt_rx_seq[bucket.pkt_count] = cur_seq;
         bucket.pkt_count += 1;
 
-        // Stage 1: Iterative Syndrome Peeling (RF bit-flip correction)
+        // Stage 1: Iterative Syndrome Peeling (RF bit-flip correction & cycle cohort refresh)
         let repaired_packets = Self::syndrome_peel_bucket(bucket);
 
-        // Stage 2: Pre-check `pkt_count >= K + 2` AND full bitmask union coverage
+        // Stage 2: Pre-check `pkt_count >= K + 2`, modulo-4 cadence, AND full bitmask union coverage
         // before running Capture + SIC distillation.
         let mut decoded_count = 0usize;
         let bundle_len = hdr.bundle_len as usize;
@@ -447,6 +519,8 @@ impl TwoStageDecoder {
         {
             match self.solver.distill_step(
                 &mut bucket.packets,
+                &mut bucket.pkt_rx_seq,
+                cur_seq,
                 bucket.pkt_count,
                 sizing.k,
                 sizing.sym_words,
@@ -462,7 +536,7 @@ impl TwoStageDecoder {
                     bucket.verified_clean = BitMask192::empty();
 
                     // Recompute `union_mask` over the remaining unpurged packets
-                    // before the `while` condition checks whether another bundle can solve!
+                    // before the `while` condition checks whether another bundle can solve
                     bucket.union_mask = CoeffMask96::empty();
                     for i in 0..new_len {
                         for mw in 0..mask_words {

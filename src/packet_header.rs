@@ -59,29 +59,69 @@ pub struct SizingParams {
     pub sym_bytes: usize,
 }
 
-/// Derives `(K, sym_words, sym_bytes)` directly from `bundle_len` (`1..=4096`) using the
-/// Two-Tier Block & Symbol Sizing Grid:
+/// Number of mandatory trailing inner CRC-32 bytes appended past `bundle_len` (`1..=4096`).
+/// Total encoded byte span across the fountain blocks is `encoded_len = bundle_len + 4` (`5..=4100`).
+pub const BUNDLE_CRC32_BYTES: usize = 4;
+
+/// Computes the IEEE 802.3 CRC-32 over `payload[..payload_len]`.
+#[inline]
+pub fn compute_bundle_crc32(payload: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFFu32;
+    for &byte in payload {
+        crc ^= byte as u32;
+        for _ in 0..8 {
+            if (crc & 1) != 0 {
+                crc = (crc >> 1) ^ 0xEDB8_8320;
+            } else {
+                crc >>= 1;
+            }
+        }
+    }
+    !crc
+}
+
+/// Validates an assembled `encoded_buf` of length `payload_len + 4` where the trailing
+/// 4 bytes hold the little-endian CRC-32 of `encoded_buf[..payload_len]`.
+#[inline]
+pub fn verify_bundle_crc32(encoded_buf: &[u8]) -> bool {
+    if encoded_buf.len() <= BUNDLE_CRC32_BYTES {
+        return false;
+    }
+    let payload_len = encoded_buf.len() - BUNDLE_CRC32_BYTES;
+    let expected = u32::from_le_bytes([
+        encoded_buf[payload_len],
+        encoded_buf[payload_len + 1],
+        encoded_buf[payload_len + 2],
+        encoded_buf[payload_len + 3],
+    ]);
+    compute_bundle_crc32(&encoded_buf[..payload_len]) == expected
+}
+
+/// Derives `(K, sym_words, sym_bytes)` directly from `bundle_len` (`1..=4096` usable
+/// application bytes), accounting for the mandatory 4-byte trailing CRC-32 (`encoded_len = bundle_len + 4`, `5..=4100` B):
 ///
-/// * **Tier A (`1..=1024` bytes, `K = 32`):**
-///   * `1..=128` B   -> `sym_bytes = 4`  (`1` word)
-///   * `129..=256` B -> `sym_bytes = 8`  (`2` words)
-///   * `257..=512` B -> `sym_bytes = 16` (`4` words)
-///   * `513..=1024` B -> `sym_bytes = 32` (`8` words)
-/// * **Tier B (`1025..=4096` bytes, `K = 90`):**
-///   * `sym_bytes = ceil(bundle_len / 90)` rounded up to the next 4-byte (`u32`) multiple
-///     (`12, 16, 20, 24, 28, 32, 36, 40, 44, 48` bytes -> `3..=12` words).
+/// * **Tier A (`encoded_len` `5..=1024` B -> `bundle_len` `1..=1020` B, `K = 32`):**
+///   * `1..=124` B payload (`5..=128` B encoded)     -> `sym_bytes = 4`  (`1` word)
+///   * `125..=252` B payload (`129..=256` B encoded)  -> `sym_bytes = 8`  (`2` words)
+///   * `253..=508` B payload (`257..=512` B encoded)  -> `sym_bytes = 16` (`4` words)
+///   * `509..=1020` B payload (`513..=1024` B encoded) -> `sym_bytes = 32` (`8` words)
+/// * **Tier B (`encoded_len` `1025..=4100` B -> `bundle_len` `1021..=4096` B, `K = 90`):**
+///   * `sym_bytes = ceil((bundle_len + 4) / 90)` rounded up to the next 4-byte (`u32`) multiple
+///     (`12..=48` bytes -> `3..=12` words; `4096 + 4 = 4100` B -> `48` bytes / `12` words).
 #[inline]
 pub const fn derive_sizing(bundle_len: usize) -> Option<SizingParams> {
     if bundle_len == 0 || bundle_len > MAX_BUNDLE_LEN {
         return None;
     }
 
-    if bundle_len <= TIER_A_MAX_LEN {
-        let sym_words = if bundle_len <= 128 {
+    let encoded_len = bundle_len + BUNDLE_CRC32_BYTES;
+
+    if encoded_len <= TIER_A_MAX_LEN {
+        let sym_words = if encoded_len <= 128 {
             1 // 4 bytes
-        } else if bundle_len <= 256 {
+        } else if encoded_len <= 256 {
             2 // 8 bytes
-        } else if bundle_len <= 512 {
+        } else if encoded_len <= 512 {
             4 // 16 bytes
         } else {
             8 // 32 bytes
@@ -92,8 +132,8 @@ pub const fn derive_sizing(bundle_len: usize) -> Option<SizingParams> {
             sym_bytes: sym_words * 4,
         })
     } else {
-        // Minimum bytes per block for K = 90, rounded up to a 4-byte (u32) word boundary
-        let min_bytes = (bundle_len + TIER_B_K - 1) / TIER_B_K;
+        // Minimum bytes per block for K = 90 over `bundle_len + 4`, rounded up to a u32 boundary
+        let min_bytes = (encoded_len + TIER_B_K - 1) / TIER_B_K;
         let sym_words = (min_bytes + 3) >> 2;
         Some(SizingParams {
             k: TIER_B_K,
@@ -320,7 +360,7 @@ const fn gcd(mut a: usize, mut b: usize) -> usize {
 }
 
 /// Encodes a complete on-the-wire fountain packet (`12-byte header + sym_bytes payload`)
-/// into `frame_out` from `bundle[..bundle_len]`, applying `block_id mod 16` check-nibble
+/// into `frame_out` from `bundle[..bundle_len]`, applying `block_id` check-bytes
 /// virtual padding for bytes past `bundle_len`.
 ///
 /// Returns `(total_frame_bytes, SizingParams)` on success.
@@ -629,72 +669,72 @@ mod tests {
     }
     #[test]
     fn test_two_tier_sizing_grid() {
-        // Tier A: K = 32, power-of-2 symbol sizes (4, 8, 16, 32 bytes)
+        // Tier A: K = 32, power-of-2 symbol sizes over `encoded_len = bundle_len + 4`
         assert_eq!(
             derive_sizing(1),
             Some(SizingParams {
                 k: 32,
                 sym_words: 1,
                 sym_bytes: 4
-            })
+            }) // 1 + 4 = 5 B
         );
         assert_eq!(
-            derive_sizing(128),
+            derive_sizing(124),
             Some(SizingParams {
                 k: 32,
                 sym_words: 1,
                 sym_bytes: 4
-            })
+            }) // 124 + 4 = 128 B
         );
         assert_eq!(
-            derive_sizing(129),
+            derive_sizing(125),
             Some(SizingParams {
                 k: 32,
                 sym_words: 2,
                 sym_bytes: 8
-            })
+            }) // 125 + 4 = 129 B
         );
         assert_eq!(
-            derive_sizing(512),
+            derive_sizing(508),
             Some(SizingParams {
                 k: 32,
                 sym_words: 4,
                 sym_bytes: 16
-            })
+            }) // 508 + 4 = 512 B
         );
         assert_eq!(
-            derive_sizing(1024),
+            derive_sizing(1020),
             Some(SizingParams {
                 k: 32,
                 sym_words: 8,
                 sym_bytes: 32
-            })
+            }) // 1020 + 4 = 1024 B
         );
 
-        // Tier B: K = 90, 4-byte aligned symbol sizes (12..=48 bytes)
+        // Tier B: K = 90, 4-byte aligned symbol sizes over `encoded_len = bundle_len + 4`
         assert_eq!(
-            derive_sizing(1025),
+            derive_sizing(1021),
             Some(SizingParams {
                 k: 90,
                 sym_words: 3,
                 sym_bytes: 12
-            }) // 90 * 12 = 1080
+            }) // (1021 + 4 = 1025 B) -> 90 * 12 = 1080 B
         );
         assert_eq!(
-            derive_sizing(1440),
+            derive_sizing(1436),
             Some(SizingParams {
                 k: 90,
                 sym_words: 4,
                 sym_bytes: 16
-            }) // 90 * 16 = 1440
+            }) // (1436 + 4 = 1440 B) -> 90 * 16 = 1440 B
         );
         assert_eq!(
-            derive_sizing(1441),
+            derive_sizing(1437),
             Some(SizingParams {
                 k: 90,
                 sym_words: 5,
                 sym_bytes: 20
-            }) // 90 * 20 = 1800
+            }) // (1437 + 4 = 1441 B) -> 90 * 20 = 1800 B
         );
         assert_eq!(
             derive_sizing(4096),
@@ -702,7 +742,7 @@ mod tests {
                 k: 90,
                 sym_words: 12,
                 sym_bytes: 48
-            }) // 90 * 48 = 4320
+            }) // (4096 + 4 = 4100 B) -> 90 * 48 = 4320 B
         );
 
         assert_eq!(derive_sizing(0), None);
