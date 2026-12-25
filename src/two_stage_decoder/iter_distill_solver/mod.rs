@@ -1143,6 +1143,25 @@ impl DistillerWorkspace {
                 }
             }
 
+            // Reclaim `self.rows` capacity from parity rows whose participating blocks
+            // currently have zero active candidates, preserving `QueueConservesPool`.
+            let mut write_r = 0usize;
+            for read_r in 0..self.row_count {
+                let row = self.rows[read_r];
+                if !row.active {
+                    continue;
+                }
+                let has_any_cand = (0..full_data_blocks).any(|b| {
+                    row.coeff.test(b)
+                        && (self.active_cands[b][0].is_valid()
+                            || self.active_cands[b][1].is_valid())
+                });
+                if has_any_cand {
+                    self.rows[write_r] = row;
+                    write_r += 1;
+                }
+            }
+            self.row_count = write_r;
         }
 
         evicted_any
