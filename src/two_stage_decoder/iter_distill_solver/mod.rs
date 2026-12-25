@@ -384,26 +384,33 @@ impl DistillerWorkspace {
                     }
                 } else {
                     // Multi-degree parity packet -> register equation row referencing `pkt_idx`
-                    if self.row_count < self.rows.len() {
-                        let dup = (0..self.row_count).any(|r| {
-                            self.rows[r].active
-                                && self.rows[r].coeff.0[..mask_words]
-                                    == packets[pkt_idx].coeff.0[..mask_words]
-                                && self.rows[r].data[..sym_words]
-                                    == packets[pkt_idx].data[..sym_words]
-                        });
-                        if !dup {
+                    let dup = (0..self.row_count).any(|r| {
+                        self.rows[r].active
+                            && self.rows[r].coeff.0[..mask_words]
+                                == packets[pkt_idx].coeff.0[..mask_words]
+                            && self.rows[r].data[..sym_words]
+                                == packets[pkt_idx].data[..sym_words]
+                    });
+                    if !dup {
+                        let target_slot = if self.row_count < self.rows.len() {
                             let idx = self.row_count;
+                            self.row_count += 1;
+                            Some(idx)
+                        } else {
+                            // Reuse any inactive row slot if `MAX_ACTIVE_ROWS` was reached
+                            (0..self.row_count).find(|&r| !self.rows[r].active)
+                        };
+
+                        if let Some(idx) = target_slot {
                             self.rows[idx].coeff = packets[pkt_idx].coeff;
                             self.rows[idx].data[..sym_words]
                                 .copy_from_slice(&packets[pkt_idx].data[..sym_words]);
                             self.rows[idx].src_pkt = pkt_idx as u8;
                             self.rows[idx].active = true;
-                            self.row_count += 1;
+                        } else if !next_later_pile.test(pkt_idx) {
+                            next_later_pile.set(pkt_idx);
+                            deferred_count += 1;
                         }
-                    } else if !next_later_pile.test(pkt_idx) {
-                        next_later_pile.set(pkt_idx);
-                        deferred_count += 1;
                     }
                 }
                 // Propagate peeling & reduced-row GF(2) elimination
