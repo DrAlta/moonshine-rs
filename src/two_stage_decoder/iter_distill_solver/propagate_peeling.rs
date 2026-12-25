@@ -108,6 +108,79 @@ impl super::DistillerWorkspace {
             if progress {
                 continue;
             }
+            // Step 1.5: Fast pairwise weight-1 cancellation (`(rem_coeff[i] ^ rem_coeff[j]).weight == 1`)
+            // Resolves coupled rows whose masks differ by a single block in O(1) XORs
+            // before invoking full O(K^3) Gauss-Jordan elimination.
+            'pairwise: for i in 0..cur_rows {
+                let wi = rem_weight[i];
+                if wi < 2 {
+                    continue;
+                }
+                for j in (i + 1)..cur_rows {
+                    let wj = rem_weight[j];
+                    if wj < 2 || wi.abs_diff(wj) != 1 {
+                        continue;
+                    }
+
+                    let mut diff = CoeffMask96::empty();
+                    for mw in 0..mask_words {
+                        diff.0[mw] = rem_coeff[i].0[mw] ^ rem_coeff[j].0[mw];
+                    }
+                    if diff.weight(mask_words) != 1 {
+                        continue;
+                    }
+
+                    let target = diff.first_set(mask_words).unwrap();
+                    let mut derived = [0u32; MAX_SYM_WORDS];
+                    for w in 0..sym_words {
+                        derived[w] = rem_data[i][w] ^ rem_data[j][w];
+                    }
+
+                    let already = (0..MAX_CANDS).any(|s| {
+                        let cand = self.active_cands[target][s];
+                        cand.is_valid()
+                            && self.resolve_cand(cand, packets)[..sym_words]
+                                == derived[..sym_words]
+                    });
+                    if already {
+                        let _ = self.insert_or_reinforce_derived(
+                            target,
+                            &derived[..sym_words],
+                            packets,
+                            sym_words,
+                            full_data_blocks,
+                        );
+                    } else if !self.active_cands[target][0].is_valid()
+                        || !self.active_cands[target][1].is_valid()
+                    {
+                        if matches!(
+                            self.insert_or_reinforce_derived(
+                                target,
+                                &derived[..sym_words],
+                                packets,
+                                sym_words,
+                                full_data_blocks,
+                            ),
+                            InsertResult::Accepted
+                        ) {
+                            let _ = self.insert_or_reinforce_derived(
+                                target,
+                                &derived[..sym_words],
+                                packets,
+                                sym_words,
+                                full_data_blocks,
+                            );
+                            progress = true;
+                            break 'pairwise;
+                        }
+                    }
+                }
+            }
+
+            if progress {
+                continue;
+            }
+
 
             // Step 2: Full GF(2) Gaussian Echelon Reduction on temporary `rem_coeff[0..cur_rows]`
             let mut pivot_row_for_col = [None::<usize>; MAX_K];

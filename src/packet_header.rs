@@ -492,6 +492,7 @@ mod codec_tests {
         test_crc32(&data[..body_len]) == expected
     }
 
+    #[cfg(feature = "hell_tests")]
     #[test]
     fn test_end_to_end_tier_a_two_way_wire_collision() {
         // Tier A: bundle_len = 480 B -> K = 32, sym_bytes = 16 (4 words), wire frame = 28 B

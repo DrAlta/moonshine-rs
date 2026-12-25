@@ -406,7 +406,6 @@ impl DistillerWorkspace {
                         deferred_count += 1;
                     }
                 }
-
                 // Propagate peeling & reduced-row GF(2) elimination
                 self.propagate_peeling(
                     packets,
@@ -416,32 +415,33 @@ impl DistillerWorkspace {
                     &mut next_later_pile,
                     &mut deferred_count,
                 );
+            } // <--- End of `for pkt_idx in 0..pkt_count` loop
 
-                // Attempt to assemble & CRC-validate a complete message
-                if self.all_blocks_have_candidate(k)
-                    && self.assemble_and_validate(
-                        packets,
-                        k,
-                        mask_words,
-                        sym_words,
-                        bundle_len,
-                        out_buf,
-                        &verify_inner_crc,
-                    )
-                {
-                    let new_len = Self::purge_solved_message(
-                        packets,
-                        pkt_rx_seq,
-                        pkt_count,
-                        k,
-                        sym_words,
-                        &out_buf[..bundle_len],
-                    );
-                    return DistillOutcome::DistilledOne {
-                        new_len,
-                        bytes_written: bundle_len,
-                    };
-                }
+            // Run DFS assembly & CRC validation ONCE per pass after all packets in
+            // `now_pile` have been ingested and peeled (instead of 100x inside the loop).
+            if self.all_blocks_have_candidate(k)
+                && self.assemble_and_validate(
+                    packets,
+                    k,
+                    mask_words,
+                    sym_words,
+                    bundle_len,
+                    out_buf,
+                    &verify_inner_crc,
+                )
+            {
+                let new_len = Self::purge_solved_message(
+                    packets,
+                    pkt_rx_seq,
+                    pkt_count,
+                    k,
+                    sym_words,
+                    &out_buf[..bundle_len],
+                );
+                return DistillOutcome::DistilledOne {
+                    new_len,
+                    bytes_written: bundle_len,
+                };
             }
 
             if deferred_count == 0 {
