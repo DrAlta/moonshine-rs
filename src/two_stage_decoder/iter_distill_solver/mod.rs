@@ -320,8 +320,7 @@ impl DistillerWorkspace {
         // 1. Pre-seed deterministic 100%-padded trailing blocks (`full_data_blocks..k`)
         //    with max support (7) so they are never evicted.
         for block_id in full_data_blocks..k {
-            let nib = (block_id & 0x0F) as u8;
-            let pad_byte = (nib << 4) | nib;
+            let pad_byte = block_id as u8;
             let pad_word = u32::from_le_bytes([pad_byte; 4]);
             let mut pad_sym = [0u32; MAX_SYM_WORDS];
             for w in 0..sym_words {
@@ -819,8 +818,7 @@ impl DistillerWorkspace {
         for b in 0..k {
             let slot = assigned[b].unwrap() as usize;
             let c_data = self.resolve_cand(self.active_cands[b][slot], packets);
-            let expected_nib = (b & 0x0F) as u8;
-            let expected_pad_byte = (expected_nib << 4) | expected_nib;
+            let expected_pad_byte = b as u8;
 
             for w in 0..sym_words {
                 let bytes = c_data[w].to_le_bytes();
@@ -859,8 +857,7 @@ impl DistillerWorkspace {
                 if !packets[i].coeff.test(block_id) {
                     continue;
                 }
-                let nib = (block_id & 0x0F) as u8;
-                let pad_byte = (nib << 4) | nib;
+                let pad_byte = block_id as u8;
 
                 for w in 0..sym_words {
                     let mut bytes = [pad_byte; 4];

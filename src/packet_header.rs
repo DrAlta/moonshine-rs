@@ -356,8 +356,7 @@ pub fn encode_wire_frame(
         if !coeff.test(block_id) {
             continue;
         }
-        let nib = (block_id & 0x0F) as u8;
-        let pad_byte = (nib << 4) | nib;
+        let pad_byte = block_id as u8;
 
         for w in 0..sizing.sym_words {
             let mut bytes = [pad_byte; 4];

@@ -59,8 +59,7 @@ fn encode_packet(
         if !coeff.test(block_id) {
             continue;
         }
-        let expected_nib = (block_id & 0x0F) as u8;
-        let pad_byte = (expected_nib << 4) | expected_nib;
+        let pad_byte = block_id as u8;
 
         for w in 0..sym_words {
             let mut bytes = [pad_byte; 4];
