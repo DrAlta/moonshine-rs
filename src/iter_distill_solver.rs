@@ -604,9 +604,23 @@ impl DistillerWorkspace {
         tail
     }
 
-    /// Assembles a complete candidate message by ordering source blocks by parity-row
-    /// overlap count (most connected hub blocks first), seeding from the highest-degree
-    /// block, and propagating/branching slot assignments across all active parity rows.
+    /// Finds the root representative and cumulative slot-flip parity (`0` = same slot,
+    /// `1` = opposite slot) for block `b` in the degree-2 signed equivalence forest.
+    #[inline]
+    fn find_eq_root(parent: &[u8; MAX_K], flip: &[u8; MAX_K], mut b: usize) -> (usize, u8) {
+        let mut acc_flip = 0u8;
+        while parent[b] as usize != b {
+            acc_flip ^= flip[b];
+            b = parent[b] as usize;
+        }
+        (b, acc_flip)
+    }
+
+    /// Assembles a complete candidate message by:
+    /// 1. Building a signed equivalence forest (`eq_parent`, `eq_flip`) from all active
+    ///    degree-2 parity rows so coupled blocks lock together as single binary variables.
+    /// 2. Ordering blocks by parity-row connectivity (most connected hub blocks first).
+    /// 3. Propagating component locks and unit-row constraints with bounded DFS branching.
     #[allow(clippy::too_many_arguments)]
     fn assemble_and_validate<F>(
         &self,
@@ -623,6 +637,13 @@ impl DistillerWorkspace {
     {
         let sym_bytes = sym_words * 4;
         let full_data_blocks = (bundle_len + sym_bytes - 1) / sym_bytes;
+
+        // 1. Build signed equivalence forest from active degree-2 rows (`b1 ^ b2 == row.data`)
+        let mut eq_parent = [0u8; MAX_K];
+        let mut eq_flip = [0u8; MAX_K];
+        for i in 0..MAX_K {
+            eq_parent[i] = i as u8;
+        }
 
         let mut block_deg = [0u16; MAX_K];
         for r_idx in 0..self.row_count {
@@ -641,6 +662,65 @@ impl DistillerWorkspace {
                     }
                 }
             }
+
+            if row.coeff.weight(mask_words) != 2 {
+                continue;
+            }
+            let b1 = row.coeff.first_set(mask_words).unwrap();
+            let mut tmp = row.coeff;
+            tmp.clear(b1);
+            let b2 = tmp.first_set(mask_words).unwrap();
+            if b1 >= full_data_blocks || b2 >= full_data_blocks {
+                continue;
+            }
+
+            // Check which slot pairs `(s1, s2)` satisfy `cand[b1][s1] ^ cand[b2][s2] == row.data`
+            let mut valid_mask = 0u8; // bit (s1 * 2 + s2)
+            for s1 in 0..MAX_CANDS {
+                let c1 = self.active_cands[b1][s1];
+                if !c1.is_valid() {
+                    continue;
+                }
+                let d1 = self.resolve_cand(c1, packets);
+                for s2 in 0..MAX_CANDS {
+                    let c2 = self.active_cands[b2][s2];
+                    if !c2.is_valid() {
+                        continue;
+                    }
+                    let d2 = self.resolve_cand(c2, packets);
+                    if (0..sym_words).all(|w| (d1[w] ^ d2[w]) == row.data[w]) {
+                        valid_mask |= 1u8 << (s1 * 2 + s2);
+                    }
+                }
+            }
+
+            // Determine if this row enforces a consistent relative slot parity (`s1 ^ s2 == rel_flip`):
+            // - Only `(0,0)` and/or `(1,1)` match (`valid_mask & 0b0110 == 0` and `valid_mask != 0`) -> `rel_flip = 0`
+            // - Only `(0,1)` and/or `(1,0)` match (`valid_mask & 0b1001 == 0` and `valid_mask != 0`) -> `rel_flip = 1`
+            let rel_flip = if valid_mask != 0 && (valid_mask & 0b0110) == 0 {
+                Some(0u8)
+            } else if valid_mask != 0 && (valid_mask & 0b1001) == 0 {
+                Some(1u8)
+            } else {
+                None
+            };
+
+            if let Some(rf) = rel_flip {
+                let (r1, f1) = Self::find_eq_root(&eq_parent, &eq_flip, b1);
+                let (r2, f2) = Self::find_eq_root(&eq_parent, &eq_flip, b2);
+                if r1 != r2 {
+                    eq_parent[r2] = r1 as u8;
+                    eq_flip[r2] = f1 ^ f2 ^ rf;
+                }
+            }
+        }
+
+        // Boost degree score by equivalence component size so the largest locked component
+        // is always seeded first at the root of the search.
+        let mut comp_size = [0u16; MAX_K];
+        for b in 0..full_data_blocks {
+            let (root, _) = Self::find_eq_root(&eq_parent, &eq_flip, b);
+            comp_size[root] = comp_size[root].saturating_add(1);
         }
 
         let mut order = [0usize; MAX_K];
@@ -649,10 +729,16 @@ impl DistillerWorkspace {
         }
         for i in 1..full_data_blocks {
             let key = order[i];
-            let key_deg = block_deg[key];
+            let (r_key, _) = Self::find_eq_root(&eq_parent, &eq_flip, key);
+            let key_score = (comp_size[r_key], block_deg[key]);
             let mut j = i;
-            while j > 0 && block_deg[order[j - 1]] < key_deg {
-                order[j] = order[j - 1];
+            while j > 0 {
+                let prev = order[j - 1];
+                let (r_prev, _) = Self::find_eq_root(&eq_parent, &eq_flip, prev);
+                if (comp_size[r_prev], block_deg[prev]) >= key_score {
+                    break;
+                }
+                order[j] = prev;
                 j -= 1;
             }
             order[j] = key;
@@ -676,6 +762,8 @@ impl DistillerWorkspace {
                 packets,
                 &mut assigned,
                 &order,
+                &eq_parent,
+                &eq_flip,
                 full_data_blocks,
                 k,
                 mask_words,
@@ -698,6 +786,8 @@ impl DistillerWorkspace {
         packets: &[RawPacket],
         assigned: &mut [Option<u8>; MAX_K],
         order: &[usize; MAX_K],
+        eq_parent: &[u8; MAX_K],
+        eq_flip: &[u8; MAX_K],
         full_data_blocks: usize,
         k: usize,
         mask_words: usize,
@@ -719,6 +809,36 @@ impl DistillerWorkspace {
         let mut changed = true;
         while changed {
             changed = false;
+
+            // Phase A: Propagate any assigned block across its entire degree-2 equivalence component
+            for b in 0..full_data_blocks {
+                let Some(b_slot) = assigned[b] else {
+                    continue;
+                };
+                let (root, f_b) = Self::find_eq_root(eq_parent, eq_flip, b);
+                let root_slot = b_slot ^ f_b;
+
+                for peer in 0..full_data_blocks {
+                    if assigned[peer].is_some() {
+                        continue;
+                    }
+                    let (p_root, f_p) = Self::find_eq_root(eq_parent, eq_flip, peer);
+                    if p_root == root {
+                        let target_slot = (root_slot ^ f_p) as usize;
+                        if target_slot < MAX_CANDS
+                            && self.active_cands[peer][target_slot].is_valid()
+                        {
+                            assigned[peer] = Some(target_slot as u8);
+                            changed = true;
+                        } else {
+                            // Equivalence component requires a vacant slot -> contradiction
+                            return false;
+                        }
+                    }
+                }
+            }
+
+            // Phase B: Unit-clause propagation across all active parity rows (`deg = 2..=K`)
             for r_idx in 0..self.row_count {
                 let row = &self.rows[r_idx];
                 if !row.active {
@@ -749,7 +869,6 @@ impl DistillerWorkspace {
                         }
                     }
                 }
-
                 if unassigned_count == 1 {
                     let target = unassigned_b.unwrap();
                     for s in 0..MAX_CANDS {
@@ -764,6 +883,7 @@ impl DistillerWorkspace {
                         }
                     }
                 }
+
             }
         }
 
@@ -835,6 +955,8 @@ impl DistillerWorkspace {
                     packets,
                     assigned,
                     order,
+                    eq_parent,
+                    eq_flip,
                     full_data_blocks,
                     k,
                     mask_words,
