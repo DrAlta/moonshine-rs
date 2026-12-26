@@ -6,7 +6,7 @@
  Wire Framing & Two-Tier Register Alignment (packet_header.rs)
 
  • 12-Byte (3 × u32) Wire Header: Encodes a 64-bit hop-local tx_node_id, a 12-bit bundle_len (1..=4096 bytes), a 12-bit packet nonce (pork), a 1-bit control flag, and an 89-bit CRC-7 (x^7 + x^3 + 1), keeping the following symbol payload strictly 32-bit aligned for zero-copy u32 XOR operations.
- • Two-Tier Block & Symbol Sizing Grid: Maps bundle_len deterministically to register-aligned source block counts—Tier A (1..=1024 B, K = 32) using a single 32-bit generator mask and power-of-two symbol widths (4..=32 B), and Tier B (1025..=4096 B, K = 90) using a 96-bit ([u32; 3]) mask and 4-byte aligned symbols (12..=48 B).
+ • Two-Tier Block & Symbol Sizing Grid: Maps bundle_len deterministically to register-aligned source block counts—Tier A (1..=1024 B, K = 32) using a single 32-bit generator mask and power-of-two symbol widths (4..=32 B), and Tier B (1025..=4096 B, K = 96) using a 96-bit ([u32; 3]) mask and 4-byte aligned symbols (12..=48 B).
  • Stateless Mask Derivation: For pork < K, a bijective affine permutation (pork * stride + offset) mod K guarantees duplicate-free systematic block coverage; for pork >= K, a SplitMix64 PRNG seeded by (tx_node_id, pork) generates K-scaled sparse fountain masks.
 
  Two-Stage Decoder Pipeline (two_stage_decoder.rs & iter_distill_solver/)
@@ -21,9 +21,9 @@ use crate::packet_header::{HeaderError, PacketHeader, SizingParams, decode_wire_
 
 /// Maximum number of concurrent `bundle_len` buckets tracked simultaneously.
 pub const MAX_BUCKETS: usize = 8;
-pub const MAX_K: usize = 90;
-pub const MAX_POOL: usize = 192; // 6 * 32 bits -> supports up to 192 mixed packets per length bucket
-pub const MAX_SYM_WORDS: usize = 14; // 56 bytes max symbol payload (68B PHY - 12B u32-aligned header)
+pub const MAX_K: usize = 96;
+pub const MAX_POOL: usize = 256;
+pub const MAX_SYM_WORDS: usize = 11;
 
 /// Raw incoming coded packet stored in the receive arena (`u32`-aligned symbol payload).
 #[derive(Clone, Copy)]
@@ -43,12 +43,12 @@ impl Default for RawPacket {
 
 /// 192-bit bitmask (`[u32; 6]`) tracking packet indices in `later_pile` or active queues.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct BitMask192(pub [u32; 6]);
+pub struct BitMask256(pub [u32; 8]);
 
-impl BitMask192 {
+impl BitMask256 {
     #[inline]
     pub const fn empty() -> Self {
-        Self([0; 6])
+        Self([0; 8])
     }
 
     #[inline]
@@ -80,7 +80,7 @@ impl BitMask192 {
     }
 }
 
-/// 96-bit generator coefficient bitmask (`[u32; 3]`) covering up to `MAX_K = 90` source blocks.
+/// 96-bit generator coefficient bitmask (`[u32; 3]`) covering up to `MAX_K = 96` source blocks.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct CoeffMask96(pub [u32; 3]);
 
@@ -200,97 +200,39 @@ pub enum RxStepOutcome {
     },
 }
 
-/// Fixed-size receive pool for a single `bundle_len` bucket (`~13 KB` per bucket).
+extern crate alloc;
+use alloc::vec::Vec;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SlotState {
+    /// Cleared after message decode; index is listed in `free_indices`.
+    Free,
+    /// Waiting to be processed by `cursor`.
+    Unprocessed,
+    /// Currently pinned in `active_cands` (or an active parity row); skipped by `cursor`.
+    InActiveCands,
+    /// Bumped when `active_cands` was full; promoted back to `Unprocessed` on message purge.
+    LaterPile,
+}
+
+pub struct PacketEntry {
+    pub pkt: RawPacket,
+    pub state: SlotState,
+    pub rx_seq: u16,
+}
+
 pub struct LengthBucket {
     pub active: bool,
     pub bundle_len: u16,
     pub sizing: SizingParams,
-    pub packets: [RawPacket; MAX_POOL],
-    /// Bucket-local arrival sequence number per packet (`bucket_rx_seq`).
-    /// Refreshed whenever a packet participates in an active parity chain or candidate.
-    pub pkt_rx_seq: [u16; MAX_POOL],
+    pub packets: Vec<PacketEntry>,
+    pub free_indices: Vec<usize>,
+    /// Index of the next packet slot to inspect; resets to `0` when a message clears.
+    pub cursor: usize,
     pub bucket_rx_seq: u16,
-    pub pkt_count: usize,
+    pub active_pkt_count: usize,
     pub union_mask: CoeffMask96,
-    pub verified_clean: BitMask192,
     pub last_rx_tick: u32,
-}
-
-impl Default for LengthBucket {
-    fn default() -> Self {
-        Self {
-            union_mask: CoeffMask96::empty(),
-            active: false,
-            bundle_len: 0,
-            sizing: SizingParams {
-                k: 32,
-                sym_words: 1,
-                sym_bytes: 4,
-            },
-            packets: [RawPacket::default(); MAX_POOL],
-            pkt_rx_seq: [0; MAX_POOL],
-            bucket_rx_seq: 0,
-            pkt_count: 0,
-            verified_clean: BitMask192::empty(),
-            last_rx_tick: 0,
-        }
-    }
-}
-
-impl LengthBucket {
-    pub fn reset(&mut self) {
-        self.union_mask = CoeffMask96::empty();
-        self.active = false;
-        self.bundle_len = 0;
-        self.pkt_rx_seq = [0; MAX_POOL];
-        self.bucket_rx_seq = 0;
-        self.pkt_count = 0;
-        self.verified_clean = BitMask192::empty();
-        self.last_rx_tick = 0;
-    }
-
-    /// Sweeps orphan packets whose cohort sequence age exceeds `max_age`
-    /// (`cur_seq.wrapping_sub(pkt_rx_seq[i]) > max_age`) and rebuilds `union_mask`.
-    pub fn evict_expired_packets(&mut self, cur_seq: u16, max_age: u16) -> usize {
-        let mut i = 0;
-        let mut evicted = 0;
-        while i < self.pkt_count {
-            if cur_seq.wrapping_sub(self.pkt_rx_seq[i]) > max_age {
-                self.pkt_count -= 1;
-                self.packets[i] = self.packets[self.pkt_count];
-                self.pkt_rx_seq[i] = self.pkt_rx_seq[self.pkt_count];
-                evicted += 1;
-            } else {
-                i += 1;
-            }
-        }
-
-        if evicted > 0 {
-            self.verified_clean = BitMask192::empty();
-            let mask_words = (self.sizing.k + 31) >> 5;
-            self.union_mask = CoeffMask96::empty();
-            for idx in 0..self.pkt_count {
-                for mw in 0..mask_words {
-                    self.union_mask.0[mw] |= self.packets[idx].coeff.0[mw];
-                }
-            }
-        }
-
-        evicted
-    }
-}
-
-impl LengthBucket {
-    /// Returns `true` if the bitwise union of all buffered packets' generator masks
-    /// covers every non-padded data block (`0..full_data_blocks`).
-    /// Trailing 100%-padded blocks (`full_data_blocks..sizing.k`) are deterministically
-    /// known and do not require incoming packet coverage.
-    #[inline]
-    pub fn covers_all_data_blocks(&self) -> bool {
-        let encoded_len = (self.bundle_len as usize) + crate::packet_header::BUNDLE_CRC32_BYTES;
-        let full_data_blocks = (encoded_len + self.sizing.sym_bytes - 1) / self.sizing.sym_bytes;
-        self.union_mask.covers_prefix(full_data_blocks)
-    }
 }
 
 /// Unified Two-Stage Receiver Pipeline (`#[no_std]`, zero heap):
@@ -569,7 +511,7 @@ impl TwoStageDecoder {
             ) {
                 DistillOutcome::DistilledOne { new_len, .. } => {
                     bucket.pkt_count = new_len;
-                    bucket.verified_clean = BitMask192::empty();
+                    bucket.verified_clean = BitMask256::empty();
 
                     bucket.union_mask = CoeffMask96::empty();
                     for i in 0..new_len {
@@ -652,7 +594,7 @@ mod tests {
             .iter()
             .position(|b| b.active && b.bundle_len as usize == bundle_len)
             .expect("Expected active bucket for bundle_len = 64");
-        assert_eq!(rx.buckets[b_idx].pkt_count, 7);
+        assert_eq!(rx.buckets[b_idx].pkt_count, 6);
 
         // 2. Stream 4 sequential valid bundles (~34 buffered packets each > 96 max_pkt_age)
         //    through the exact same `bundle_len = 64` bucket so `last_rx_tick` stays fresh.

@@ -1,5 +1,5 @@
 use crate::two_stage_decoder::{
-    BitMask192, CoeffMask96, MAX_K, MAX_POOL, MAX_SYM_WORDS, RawPacket,
+    BitMask256, CoeffMask96, MAX_K, MAX_POOL, MAX_SYM_WORDS, RawPacket,
 };
 
 /// Maximum active candidate references per block (`[slot 0, slot 1]`).
@@ -10,17 +10,16 @@ pub const MAX_CANDS: usize = 2;
 /// Maximum derived / virtual-padding symbols stored in `derived_buf`.
 /// Indices `0..MAX_POOL` (`0..192`) reference `packets` directly;
 /// indices `192..256` reference `derived_buf[idx - 192]`.
-pub const MAX_DERIVED_SLOTS: usize = 63;
-const DERIVED_BASE: u8 = MAX_POOL as u8;
+pub const MAX_DERIVED_SLOTS: usize = 64;
 
 /// Maximum active GF(2) parity rows tracked per distillation pass.
-const MAX_ACTIVE_ROWS: usize = 128;
+const MAX_ACTIVE_ROWS: usize = 224; // Holds parity rows for two full K=96 streams (~110 each)
 
 /// Stall threshold (in incoming packets) before a low-support candidate is shuffled out.
 const STALL_AGE_LIMIT: u16 = 24;
 
 /// Maximum stall-eviction / buffer-shuffle passes per `distill_step`.
-const MAX_STALL_FLUSHES: usize = 10;
+const MAX_STALL_FLUSHES: usize = 3;
 
 /// Outcome of a single `DistillerWorkspace::distill_step` call.
 #[derive(Debug, PartialEq, Eq)]
@@ -46,7 +45,6 @@ pub struct CandRef {
     pub is_derived: bool,
     pub last_seq: u16,
 }
-
 impl Default for CandRef {
     fn default() -> Self {
         Self::EMPTY
@@ -63,7 +61,7 @@ impl CandRef {
 
     #[inline]
     pub const fn is_valid(&self) -> bool {
-        self.pool_idx != u8::MAX && self.support > 0
+        self.support > 0
     }
 
     #[inline]
@@ -141,8 +139,6 @@ impl DistillerWorkspace {
         self.rx_seq = 0;
     }
 
-    /// Resolves a `CandRef` zero-copy to its `&[u32; MAX_SYM_WORDS]` symbol payload
-    /// in either `packets` (`pool_idx < 192`) or `self.derived_buf` (`pool_idx >= 192`).
     #[inline]
     pub(crate) fn resolve_cand<'a>(
         &'a self,
@@ -150,21 +146,18 @@ impl DistillerWorkspace {
         packets: &'a [RawPacket],
     ) -> &'a [u32; MAX_SYM_WORDS] {
         let idx = cand.pool_idx as usize;
-        if idx < MAX_POOL {
+        if !cand.is_derived {
             &packets[idx].data
         } else {
-            &self.derived_buf[idx - MAX_POOL]
+            &self.derived_buf[idx]
         }
     }
 
-    /// Allocates a slot in `self.derived_buf` and returns its encoded `pool_idx` (`>= 192`),
-    /// or `None` if `MAX_DERIVED_SLOTS` is full.
     #[inline]
     pub(crate) fn alloc_derived(&mut self, data: &[u32], sym_words: usize) -> Option<u8> {
-        // Deduplicate against existing entries in `derived_buf` first
         for i in 0..self.derived_count {
             if self.derived_buf[i][..sym_words] == data[..sym_words] {
-                return Some(DERIVED_BASE + i as u8);
+                return Some(i as u8);
             }
         }
         if self.derived_count >= MAX_DERIVED_SLOTS {
@@ -173,9 +166,8 @@ impl DistillerWorkspace {
         let slot = self.derived_count;
         self.derived_buf[slot][..sym_words].copy_from_slice(&data[..sym_words]);
         self.derived_count += 1;
-        Some(DERIVED_BASE + slot as u8)
+        Some(slot as u8)
     }
-
     /// Inserts or reinforces a candidate for `block_id` using an existing `pool_idx`
     /// (`< 192` in `packets` or `>= 192` in `derived_buf`).
     pub(crate) fn insert_or_reinforce_ref(
@@ -187,10 +179,10 @@ impl DistillerWorkspace {
         full_data_blocks: usize,
         is_derived: bool,
     ) -> InsertResult {
-        let val = if (pool_idx as usize) < MAX_POOL {
+        let val = if !is_derived {
             &packets[pool_idx as usize].data[..sym_words]
         } else {
-            &self.derived_buf[(pool_idx as usize) - MAX_POOL][..sym_words]
+            &self.derived_buf[pool_idx as usize][..sym_words]
         };
 
         // 1. Check if either active slot already holds an identical payload
@@ -199,7 +191,7 @@ impl DistillerWorkspace {
             if existing.is_valid() && self.resolve_cand(existing, packets)[..sym_words] == *val {
                 if block_id < full_data_blocks {
                     // Prefer pointing directly into `packets` (`pool_idx < 192`) if solid
-                    if !is_derived && (pool_idx as usize) < MAX_POOL {
+                    if !is_derived {
                         self.active_cands[block_id][s].pool_idx = pool_idx;
                     }
                     self.active_cands[block_id][s].record_progress(self.rx_seq, is_derived);
@@ -337,14 +329,14 @@ impl DistillerWorkspace {
         }
 
         // Active queue (`now_pile`) and deferred queue (`later_pile`) over `0..pkt_count`
-        let mut now_pile = BitMask192::empty();
+        let mut now_pile = BitMask256::empty();
         for i in 0..pkt_count {
             now_pile.set(i);
         }
         let mut stall_flushes = 0usize;
 
         while !now_pile.is_empty() {
-            let mut next_later_pile = BitMask192::empty();
+            let mut next_later_pile = BitMask256::empty();
             let mut deferred_count = 0usize;
 
             for pkt_idx in 0..pkt_count {
@@ -515,7 +507,7 @@ impl DistillerWorkspace {
         for b in 0..full_data_blocks {
             for s in 0..MAX_CANDS {
                 let cref = self.active_cands[b][s];
-                if cref.is_valid() && (cref.pool_idx as usize) < pkt_count {
+                if cref.is_valid() && !cref.is_derived && (cref.pool_idx as usize) < pkt_count {
                     pkt_rx_seq[cref.pool_idx as usize] = cur_seq;
                 }
             }
@@ -663,11 +655,18 @@ impl DistillerWorkspace {
                 }
             }
 
-            if row.coeff.weight(mask_words) != 2 {
+            // Strip deterministically known trailing padding blocks (`full_data_blocks..k`)
+            // so a degree-3 packet (`b1 ^ b2 ^ pad`) is recognized as a degree-2 bridge!
+            let mut data_coeff = row.coeff;
+            for pad_b in full_data_blocks..k {
+                data_coeff.clear(pad_b);
+            }
+
+            if data_coeff.weight(mask_words) != 2 {
                 continue;
             }
-            let b1 = row.coeff.first_set(mask_words).unwrap();
-            let mut tmp = row.coeff;
+            let b1 = data_coeff.first_set(mask_words).unwrap();
+            let mut tmp = data_coeff;
             tmp.clear(b1);
             let b2 = tmp.first_set(mask_words).unwrap();
             if b1 >= full_data_blocks || b2 >= full_data_blocks {
@@ -688,7 +687,16 @@ impl DistillerWorkspace {
                         continue;
                     }
                     let d2 = self.resolve_cand(c2, packets);
-                    if (0..sym_words).all(|w| (d1[w] ^ d2[w]) == row.data[w]) {
+                    let mut target_data = row.data;
+                    for pad_b in full_data_blocks..k {
+                        if row.coeff.test(pad_b) {
+                            let pad_word = u32::from_le_bytes([pad_b as u8; 4]);
+                            for w in 0..sym_words {
+                                target_data[w] ^= pad_word;
+                            }
+                        }
+                    }
+                    if (0..sym_words).all(|w| (d1[w] ^ d2[w]) == target_data[w]) {
                         valid_mask |= 1u8 << (s1 * 2 + s2);
                     }
                 }
@@ -714,6 +722,121 @@ impl DistillerWorkspace {
                 }
             }
         }
+        // 1b. Extend equivalence forest across degree-3 data rows (`b1 ^ b2 ^ b3 ^ pad == row.data`):
+        // Whenever two blocks `(b1, b2)` already belong to the same equivalence root `r`,
+        // we know their exact relative slot values for `seed = 0` and `seed = 1`, which
+        // uniquely determines `b3`'s slot and merges `b3` into `r`!
+        for _pass in 0..3 {
+            let mut merged_any = false;
+            for r_idx in 0..self.row_count {
+                let row = &self.rows[r_idx];
+                if !row.active {
+                    continue;
+                }
+                let mut data_coeff = row.coeff;
+                for pad_b in full_data_blocks..k {
+                    data_coeff.clear(pad_b);
+                }
+                if data_coeff.weight(mask_words) != 3 {
+                    continue;
+                }
+
+                let mut bits = [0usize; 3];
+                let mut n_b = 0usize;
+                let mut scan = data_coeff;
+                while let Some(b) = scan.first_set(mask_words) {
+                    bits[n_b] = b;
+                    n_b += 1;
+                    scan.clear(b);
+                }
+                if n_b != 3 || bits[2] >= full_data_blocks {
+                    continue;
+                }
+
+                // Check if any pair among `(bits[0], bits[1], bits[2])` shares an `eq_parent` root
+                let pairs = [(0, 1, 2), (0, 2, 1), (1, 2, 0)];
+                for (i1, i2, i3) in pairs {
+                    let b1 = bits[i1];
+                    let b2 = bits[i2];
+                    let b3 = bits[i3];
+                    let (r1, f1) = Self::find_eq_root(&eq_parent, &eq_flip, b1);
+                    let (r2, f2) = Self::find_eq_root(&eq_parent, &eq_flip, b2);
+                    let (r3, f3) = Self::find_eq_root(&eq_parent, &eq_flip, b3);
+                    if r1 != r2 || r1 == r3 {
+                        continue;
+                    }
+
+                    let mut target_data = row.data;
+                    for pad_b in full_data_blocks..k {
+                        if row.coeff.test(pad_b) {
+                            let pad_word = u32::from_le_bytes([pad_b as u8; 4]);
+                            for w in 0..sym_words {
+                                target_data[w] ^= pad_word;
+                            }
+                        }
+                    }
+
+                    // For root=0 (`s1 = f1, s2 = f2`) and root=1 (`s1 = 1^f1, s2 = 1^f2`),
+                    // check if `b3` has a unique matching slot `s3`!
+                    let mut s3_for_root0 = None;
+                    let mut s3_for_root1 = None;
+
+                    for root_val in 0..2u8 {
+                        let s1 = (root_val ^ f1) as usize;
+                        let s2 = (root_val ^ f2) as usize;
+                        if s1 >= MAX_CANDS || s2 >= MAX_CANDS {
+                            continue;
+                        }
+                        let c1 = self.active_cands[b1][s1];
+                        let c2 = self.active_cands[b2][s2];
+                        if !c1.is_valid() || !c2.is_valid() {
+                            continue;
+                        }
+                        let d1 = self.resolve_cand(c1, packets);
+                        let d2 = self.resolve_cand(c2, packets);
+
+                        let mut found = None;
+                        let mut count = 0usize;
+                        for s3 in 0..MAX_CANDS {
+                            let c3 = self.active_cands[b3][s3];
+                            if !c3.is_valid() {
+                                continue;
+                            }
+                            let d3 = self.resolve_cand(c3, packets);
+                            if (0..sym_words).all(|w| (d1[w] ^ d2[w] ^ d3[w]) == target_data[w]) {
+                                found = Some(s3 as u8);
+                                count += 1;
+                            }
+                        }
+                        if count == 1 {
+                            if root_val == 0 {
+                                s3_for_root0 = found;
+                            } else {
+                                s3_for_root1 = found;
+                            }
+                        }
+                    }
+
+                    let rel_flip = match (s3_for_root0, s3_for_root1) {
+                        (Some(a), Some(b)) if (a ^ 0) == (b ^ 1) => Some(a),
+                        (Some(a), None) => Some(a),
+                        (None, Some(b)) => Some(b ^ 1),
+                        _ => None,
+                    };
+
+                    if let Some(rf) = rel_flip {
+                        eq_parent[r3] = r1 as u8;
+                        eq_flip[r3] = f3 ^ rf;
+                        merged_any = true;
+                        break;
+                    }
+                }
+            }
+            if !merged_any {
+                break;
+            }
+        }
+
 
         // Boost degree score by equivalence component size so the largest locked component
         // is always seeded first at the root of the search.
@@ -770,6 +893,8 @@ impl DistillerWorkspace {
                 sym_words,
                 bundle_len,
                 out_buf,
+                0,
+                0,
                 &mut 0usize,
                 verify_inner_crc,
             ) {
@@ -780,6 +905,7 @@ impl DistillerWorkspace {
         false
     }
 
+    #[allow(clippy::too_many_arguments)]
     #[allow(clippy::too_many_arguments)]
     fn branch_unassigned<F>(
         &self,
@@ -794,14 +920,17 @@ impl DistillerWorkspace {
         sym_words: usize,
         bundle_len: usize,
         out_buf: &mut [u8],
+        depth: usize,
+        bad_guesses: usize,
         nodes: &mut usize,
         verify_inner_crc: &F,
     ) -> bool
     where
         F: Fn(&[u8]) -> bool,
     {
-        const MAX_BRANCH_NODES: usize = 64;
-        if *nodes >= MAX_BRANCH_NODES {
+        const MAX_BRANCH_NODES: usize = 768;
+        const MAX_BAD_GUESSES: usize = 12;
+        if depth >= MAX_K || bad_guesses >= MAX_BAD_GUESSES || *nodes >= MAX_BRANCH_NODES {
             return false;
         }
         *nodes += 1;
@@ -831,14 +960,16 @@ impl DistillerWorkspace {
                             assigned[peer] = Some(target_slot as u8);
                             changed = true;
                         } else {
-                            // Equivalence component requires a vacant slot -> contradiction
                             return false;
                         }
                     }
                 }
             }
 
-            // Phase B: Unit-clause propagation across all active parity rows (`deg = 2..=K`)
+            // Phase B: Unit-clause propagation + mixed-stream contradiction pruning
+            let mut active_eval_rows = 0usize;
+            let mut satisfied_rows = 0usize;
+
             for r_idx in 0..self.row_count {
                 let row = &self.rows[r_idx];
                 if !row.active {
@@ -869,7 +1000,14 @@ impl DistillerWorkspace {
                         }
                     }
                 }
-                if unassigned_count == 1 {
+
+                if unassigned_count == 0 {
+                    active_eval_rows += 1;
+                    if expected[..sym_words].iter().all(|&w| w == 0) {
+                        satisfied_rows += 1;
+                    }
+                } else if unassigned_count == 1 {
+                    active_eval_rows += 1;
                     let target = unassigned_b.unwrap();
                     for s in 0..MAX_CANDS {
                         let cand = self.active_cands[target][s];
@@ -878,22 +1016,77 @@ impl DistillerWorkspace {
                                 == expected[..sym_words]
                         {
                             assigned[target] = Some(s as u8);
+                            satisfied_rows += 1;
                             changed = true;
                             break;
                         }
                     }
                 }
+            }
 
+            // A pure single stream satisfies ~50% of all `unassigned <= 1` rows;
+            // a mixed-stream dead branch satisfies < 15% and backtracks immediately!
+            if active_eval_rows >= 16 && satisfied_rows == 0 { return false; }
+
+        }
+
+        // Dynamic MRV selection: pick unassigned block with fewest valid slots
+        // and tightest parity-row coupling (`unassigned <= 4`).
+        let mut best_b = None;
+        let mut best_key = (usize::MAX, 0i32, usize::MAX);
+
+        for (rank, &b) in order[..full_data_blocks].iter().enumerate() {
+            if assigned[b].is_some() {
+                continue;
+            }
+            let valid_slots = (0..MAX_CANDS)
+                .filter(|&s| self.active_cands[b][s].is_valid())
+                .count();
+            if valid_slots == 0 {
+                return false;
+            }
+
+            let mut coupling_score = 0i32;
+            for r_idx in 0..self.row_count {
+                let row = &self.rows[r_idx];
+                if !row.active || !row.coeff.test(b) {
+                    continue;
+                }
+                let mut unass = 0usize;
+                let mut ass_in_row = 0usize;
+                for mw in 0..mask_words {
+                    let mut bits = row.coeff.0[mw];
+                    while bits != 0 {
+                        let tz = bits.trailing_zeros() as usize;
+                        bits &= bits - 1;
+                        let ob = (mw << 5) + tz;
+                        if ob < k {
+                            if assigned[ob].is_none() {
+                                unass += 1;
+                            } else {
+                                ass_in_row += 1;
+                            }
+                        }
+                    }
+                }
+                if unass <= 4 && ass_in_row > 0 {
+                    let tightness = (5 - unass as i32) * (5 - unass as i32);
+                    coupling_score += tightness * (1 + ass_in_row as i32);
+                }
+            }
+
+            let key = (valid_slots, -coupling_score, rank);
+            if key < best_key {
+                best_key = key;
+                best_b = Some(b);
             }
         }
 
-        let next_unassigned = order[..full_data_blocks]
-            .iter()
-            .copied()
-            .find(|&b| assigned[b].is_none());
-
-        if let Some(b) = next_unassigned {
+        if let Some(b) = best_b {
             let mut slot_scores = [0i32; MAX_CANDS];
+            let mut newly_completed = [0usize; MAX_CANDS];
+            let mut newly_satisfied = [0usize; MAX_CANDS];
+
             for slot in 0..MAX_CANDS {
                 let cand = self.active_cands[b][slot];
                 if !cand.is_valid() {
@@ -901,13 +1094,15 @@ impl DistillerWorkspace {
                     continue;
                 }
                 let b_data = self.resolve_cand(cand, packets);
+                slot_scores[slot] = if !cand.is_derived { 2 } else { 0 } + (cand.support as i32);
 
                 for r_idx in 0..self.row_count {
                     let row = &self.rows[r_idx];
                     if !row.active || !row.coeff.test(b) {
                         continue;
                     }
-                    let mut all_others_assigned = true;
+                    let mut unassigned_other = None;
+                    let mut unass_other_count = 0usize;
                     let mut acc = *b_data;
                     for mw in 0..mask_words {
                         let mut bits = row.coeff.0[mw];
@@ -925,17 +1120,36 @@ impl DistillerWorkspace {
                                     acc[w] ^= o_data[w];
                                 }
                             } else {
-                                all_others_assigned = false;
-                                break;
+                                unassigned_other = Some(ob);
+                                unass_other_count += 1;
                             }
                         }
-                        if !all_others_assigned {
-                            break;
+                    }
+                    if unass_other_count == 0 {
+                        newly_completed[slot] += 1;
+                        if acc[..sym_words] == row.data[..sym_words] {
+                            newly_satisfied[slot] += 1;
+                            slot_scores[slot] += 64;
+                        }
+                    } else if unass_other_count == 1 {
+                        let ob = unassigned_other.unwrap();
+                        let matches_next = (0..MAX_CANDS).any(|os| {
+                            let oc = self.active_cands[ob][os];
+                            oc.is_valid()
+                                && (0..sym_words).all(|w| {
+                                    (acc[w] ^ self.resolve_cand(oc, packets)[w]) == row.data[w]
+                                })
+                        });
+                        if matches_next {
+                            slot_scores[slot] += 16;
                         }
                     }
-                    if all_others_assigned && acc[..sym_words] == row.data[..sym_words] {
-                        slot_scores[slot] += 1;
-                    }
+                }
+
+                // Incremental conflict prune: if assigning `b = slot` completes >= 2 parity
+                // equations and satisfies ZERO of them, this slot violates every completed row!
+                if newly_completed[slot] >= 2 && newly_satisfied[slot] == 0 {
+                    slot_scores[slot] = -1;
                 }
             }
 
@@ -945,10 +1159,18 @@ impl DistillerWorkspace {
                 [0usize, 1]
             };
 
-            for slot in slot_order {
+            let is_tie = slot_scores[0] == slot_scores[1];
+            for (attempt_idx, slot) in slot_order.into_iter().enumerate() {
                 if slot_scores[slot] < 0 {
                     continue;
                 }
+                // Limited Discrepancy Search: charge 1 discrepancy only when backtracking
+                // (`attempt_idx > 0`), allowing the primary heuristic descent to reach any leaf!
+                let next_bad = bad_guesses + usize::from(attempt_idx > 0);
+                if next_bad >= MAX_BAD_GUESSES {
+                    continue;
+                }
+
                 let saved = *assigned;
                 assigned[b] = Some(slot as u8);
                 if self.branch_unassigned(
@@ -963,6 +1185,8 @@ impl DistillerWorkspace {
                     sym_words,
                     bundle_len,
                     out_buf,
+                    depth + 1,
+                    next_bad,
                     nodes,
                     verify_inner_crc,
                 ) {
@@ -972,6 +1196,7 @@ impl DistillerWorkspace {
             }
             return false;
         }
+
 
         let sym_bytes = sym_words * 4;
         for b in 0..k {
@@ -991,10 +1216,8 @@ impl DistillerWorkspace {
                 }
             }
         }
-
         verify_inner_crc(&out_buf[..bundle_len])
     }
-
     /// Successive Interference Cancellation (SIC) Re-Encode Purge.
     pub fn purge_solved_message(
         packets: &mut [RawPacket; MAX_POOL],
@@ -1306,7 +1529,7 @@ impl DistillerWorkspace {
         mask_words: usize,
         sym_words: usize,
         full_data_blocks: usize,
-        later_pile: &mut BitMask192,
+        later_pile: &mut BitMask256,
         deferred_count: &mut usize,
     ) {
         let mut progress = true;
@@ -1314,9 +1537,9 @@ impl DistillerWorkspace {
             progress = false;
 
             let cur_rows = self.row_count;
-            let mut rem_coeff = [CoeffMask96::empty(); 128];
-            let mut rem_data = [[0u32; MAX_SYM_WORDS]; 128];
-            let mut rem_weight = [0usize; 128];
+            let mut rem_coeff = [CoeffMask96::empty(); MAX_ACTIVE_ROWS];
+            let mut rem_data = [[0u32; MAX_SYM_WORDS]; MAX_ACTIVE_ROWS];
+            let mut rem_weight = [0usize; MAX_ACTIVE_ROWS];
 
             // Step 1: Substitute uncollided confirmed candidates into temporary `rem_coeff`
             for r_idx in 0..cur_rows {
@@ -1395,6 +1618,9 @@ impl DistillerWorkspace {
             if progress {
                 continue;
             }
+            let has_collisions = (0..full_data_blocks)
+                .any(|b| self.active_cands[b][0].is_valid() && self.active_cands[b][1].is_valid());
+            if !has_collisions {
             // Step 1.5: Fast pairwise weight-1 cancellation (`(rem_coeff[i] ^ rem_coeff[j]).weight == 1`)
             // Resolves coupled rows whose masks differ by a single block in O(1) XORs
             // before invoking full O(K^3) Gauss-Jordan elimination.
@@ -1437,23 +1663,22 @@ impl DistillerWorkspace {
                             full_data_blocks,
                         );
                     } else if !self.active_cands[target][0].is_valid()
-                    || !self.active_cands[target][1].is_valid()
-                {
-                    if matches!(
-                        self.insert_or_reinforce_derived(
-                            target,
-                            &derived[..sym_words],
-                            packets,
-                            sym_words,
-                            full_data_blocks,
-                        ),
-                        InsertResult::Accepted
-                    ) {
-                        progress = true;
-                        break 'pairwise;
+                        || !self.active_cands[target][1].is_valid()
+                    {
+                        if matches!(
+                            self.insert_or_reinforce_derived(
+                                target,
+                                &derived[..sym_words],
+                                packets,
+                                sym_words,
+                                full_data_blocks,
+                            ),
+                            InsertResult::Accepted
+                        ) {
+                            progress = true;
+                            break 'pairwise;
+                        }
                     }
-                }
-
                 }
             }
 
@@ -1461,81 +1686,83 @@ impl DistillerWorkspace {
                 continue;
             }
 
-            // Step 2: Full GF(2) Gaussian Echelon Reduction on temporary `rem_coeff[0..cur_rows]`
-            let mut pivot_row_for_col = [None::<usize>; MAX_K];
-            for r in 0..cur_rows {
-                if rem_weight[r] == 0 {
-                    continue;
-                }
-                while let Some(lead) = rem_coeff[r].first_set(mask_words) {
-                    if let Some(p_row) = pivot_row_for_col[lead] {
-                        for mw in 0..mask_words {
-                            rem_coeff[r].0[mw] ^= rem_coeff[p_row].0[mw];
-                        }
-                        for w in 0..sym_words {
-                            rem_data[r][w] ^= rem_data[p_row][w];
-                        }
-                    } else {
-                        pivot_row_for_col[lead] = Some(r);
-                        break;
+            // Step 2: Full GF(2) Gaussian Echelon Reduction ONLY when no two-stream collision
+            // is active (XORing rows across two distinct messages produces hybrid garbage).
+                let mut pivot_row_for_col = [None::<usize>; MAX_K];
+                for r in 0..cur_rows {
+                    if rem_weight[r] == 0 {
+                        continue;
                     }
-                }
-            }
-
-            for col in (0..full_data_blocks).rev() {
-                let Some(p_row) = pivot_row_for_col[col] else {
-                    continue;
-                };
-                for above_col in 0..col {
-                    if let Some(above_r) = pivot_row_for_col[above_col] {
-                        if rem_coeff[above_r].test(col) {
+                    while let Some(lead) = rem_coeff[r].first_set(mask_words) {
+                        if let Some(p_row) = pivot_row_for_col[lead] {
                             for mw in 0..mask_words {
-                                rem_coeff[above_r].0[mw] ^= rem_coeff[p_row].0[mw];
+                                rem_coeff[r].0[mw] ^= rem_coeff[p_row].0[mw];
                             }
                             for w in 0..sym_words {
-                                rem_data[above_r][w] ^= rem_data[p_row][w];
+                                rem_data[r][w] ^= rem_data[p_row][w];
                             }
+                        } else {
+                            pivot_row_for_col[lead] = Some(r);
+                            break;
                         }
                     }
                 }
 
-                if rem_coeff[p_row].weight(mask_words) == 1 {
-                    let target = col;
-                    let derived = rem_data[p_row];
-                    let already = (0..MAX_CANDS).any(|s| {
-                        let cand = self.active_cands[target][s];
-                        cand.is_valid()
-                            && self.resolve_cand(cand, packets)[..sym_words] == derived[..sym_words]
-                    });
-                    if already {
-                        let _ = self.insert_or_reinforce_derived(
-                            target,
-                            &derived[..sym_words],
-                            packets,
-                            sym_words,
-                            full_data_blocks,
-                        );
-                    } else if !self.active_cands[target][0].is_valid()
-                    || !self.active_cands[target][1].is_valid()
-                {
-                    if matches!(
-                        self.insert_or_reinforce_derived(
-                            target,
-                            &derived[..sym_words],
-                            packets,
-                            sym_words,
-                            full_data_blocks,
-                        ),
-                        InsertResult::Accepted
-                    ) {
-                        progress = true;
+                for col in (0..full_data_blocks).rev() {
+                    let Some(p_row) = pivot_row_for_col[col] else {
+                        continue;
+                    };
+                    for above_col in 0..col {
+                        if let Some(above_r) = pivot_row_for_col[above_col] {
+                            if rem_coeff[above_r].test(col) {
+                                for mw in 0..mask_words {
+                                    rem_coeff[above_r].0[mw] ^= rem_coeff[p_row].0[mw];
+                                }
+                                for w in 0..sym_words {
+                                    rem_data[above_r][w] ^= rem_data[p_row][w];
+                                }
+                            }
+                        }
+                    }
+
+                    if rem_coeff[p_row].weight(mask_words) == 1 {
+                        let target = col;
+                        let derived = rem_data[p_row];
+                        let already = (0..MAX_CANDS).any(|s| {
+                            let cand = self.active_cands[target][s];
+                            cand.is_valid()
+                                && self.resolve_cand(cand, packets)[..sym_words]
+                                    == derived[..sym_words]
+                        });
+                        if already {
+                            let _ = self.insert_or_reinforce_derived(
+                                target,
+                                &derived[..sym_words],
+                                packets,
+                                sym_words,
+                                full_data_blocks,
+                            );
+                        } else if !self.active_cands[target][0].is_valid()
+                            || !self.active_cands[target][1].is_valid()
+                        {
+                            if matches!(
+                                self.insert_or_reinforce_derived(
+                                    target,
+                                    &derived[..sym_words],
+                                    packets,
+                                    sym_words,
+                                    full_data_blocks,
+                                ),
+                                InsertResult::Accepted
+                            ) {
+                                progress = true;
+                            }
+                        }
                     }
                 }
-            }
-            }
-
-            if progress {
-                continue;
+                if progress {
+                    continue;
+                }
             }
 
             // Step 3: Multi-candidate peeling for colliding rows (`deg = 2..=4`)
