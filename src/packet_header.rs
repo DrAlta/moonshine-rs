@@ -295,10 +295,7 @@ pub fn derive_generator_mask(tx_node_id: u64, pork: u16, k: usize) -> CoeffMask9
         // Systematic phase: bijective affine permutation `(p * stride + offset) mod k`
         // guarantees every source block `0..k` is emitted once in the first `k` packets
         // with no duplicates, in a node-specific order.
-        let mut stride = ((splitmix64(&mut rng_state) as usize) % k).max(1);
-        while gcd(stride, k) != 1 {
-            stride = (stride % k) + 1;
-        }
+
         // Re-seed from `tx_node_id` alone for `stride` and `offset` so all `p < k` share
         // the exact same bijective permutation!
         let mut perm_seed = tx_node_id ^ 0xA5A5_5A5A_1234_5678;
@@ -461,53 +458,16 @@ pub fn decode_wire_frame(
 mod codec_tests {
     use super::*;
     use crate::two_stage_decoder::{RxStepOutcome, TwoStageDecoder};
-    
-        fn make_raw_payload(seed: u8, bundle_len: usize, buf: &mut [u8]) {
-            for i in 0..bundle_len {
-                buf[i] = seed
-                    .wrapping_mul(37)
-                    .wrapping_add((i as u8).wrapping_mul(13))
-                    ^ ((i >> 2) as u8);
-            }
-        }
-    
-    fn test_crc32(data: &[u8]) -> u32 {
-        let mut crc = 0xFFFF_FFFFu32;
-        for &byte in data {
-            crc ^= byte as u32;
-            for _ in 0..8 {
-                if (crc & 1) != 0 {
-                    crc = (crc >> 1) ^ 0xEDB8_8320;
-                } else {
-                    crc >>= 1;
-                }
-            }
-        }
-        !crc
-    }
 
-    fn make_crc_payload(seed: u8, total_len: usize, buf: &mut [u8]) {
-        let body_len = total_len - 4;
-        for i in 0..body_len {
+    fn make_raw_payload(seed: u8, bundle_len: usize, buf: &mut [u8]) {
+        for i in 0..bundle_len {
             buf[i] = seed
                 .wrapping_mul(37)
                 .wrapping_add((i as u8).wrapping_mul(13))
                 ^ ((i >> 2) as u8);
         }
-        let crc = test_crc32(&buf[..body_len]).to_le_bytes();
-        buf[body_len..total_len].copy_from_slice(&crc);
     }
 
-    fn verify_crc_payload(data: &[u8]) -> bool {
-        if data.len() < 4 {
-            return false;
-        }
-        let body_len = data.len() - 4;
-        let expected = u32::from_le_bytes(data[body_len..].try_into().unwrap());
-        test_crc32(&data[..body_len]) == expected
-    }
-
-    #[cfg(feature = "hell_tests")]
     #[cfg(feature = "hell_tests")]
     #[test]
     fn test_end_to_end_tier_a_two_way_wire_collision() {
@@ -536,7 +496,6 @@ mod codec_tests {
                 &wire_buf[..len_a],
                 &mut scratch,
                 verify_bundle_crc32,
-
                 |_, data| {
                     if decoded_total < 2 {
                         recovered[decoded_total][..data.len()].copy_from_slice(data);
@@ -552,7 +511,6 @@ mod codec_tests {
                     &wire_buf[..len_b],
                     &mut scratch,
                     verify_bundle_crc32,
-
                     |_, data| {
                         if decoded_total < 2 {
                             recovered[decoded_total][..data.len()].copy_from_slice(data);
@@ -582,7 +540,7 @@ mod codec_tests {
         // Tier B: bundle_len = 2000 B -> K = 90, sym_bytes = 24 (6 words), wire frame = 36 B
         let bundle_len = 2000;
         let mut msg = [0u8; 2160];
-        make_crc_payload(0x5A, bundle_len, &mut msg);
+        make_raw_payload(0x5A, bundle_len, &mut msg);
 
         let node_id = 0xCC00_1234_5678_9ABCu64;
         let mut rx = TwoStageDecoder::default();
@@ -602,7 +560,7 @@ mod codec_tests {
             let res = rx.push_wire_frame(
                 &wire_buf[..frame_len],
                 &mut scratch,
-                verify_crc_payload,
+                verify_bundle_crc32,
                 |_, data| {
                     recovered[..data.len()].copy_from_slice(data);
                     decoded = true;
