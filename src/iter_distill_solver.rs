@@ -137,7 +137,13 @@ impl BoundedTable {
     /// Selectively evicts weak/stalled slots on stall flush while preserving high-support
     /// anchors, rotating which slot is evicted across `flush` passes so dead orphan bursts
     /// cannot permanently block live streams (`flush_preserves_conservation`).
-    fn evict_stalled_slots(&mut self, k: usize, sym_words: usize, full_data_blocks: usize, flush: usize) {
+    fn evict_stalled_slots(
+        &mut self,
+        k: usize,
+        sym_words: usize,
+        full_data_blocks: usize,
+        flush: usize,
+    ) {
         if flush % 4 == 3 {
             // Every 4th flush, perform a full reset to escape any local trap
             self.clear_and_seed(k, sym_words, full_data_blocks);
@@ -252,6 +258,8 @@ impl DistillerWorkspace {
     }
 
     /// Runs one Bounded-Slot Capture + SIC distillation step over `packets[..pkt_count]`.
+    /// First attempts fast zero-cross-term distillation per distinct `tx_node_id` cohort
+    /// (`distill_subset`), then falls back to mixed-pool Capture + SIC across all packets.
     #[allow(clippy::too_many_arguments)]
     pub fn distill_step<F>(
         &mut self,
@@ -283,28 +291,111 @@ impl DistillerWorkspace {
             return DistillOutcome::InvalidParams;
         }
 
+        let full_data_blocks = (bundle_len + sym_bytes - 1) / sym_bytes;
+
+        // Fast-path: isolate packets by `tx_node_id` so colliding senders never generate
+        // cross-term candidates in `BoundedTable`.
+        let mut seen_nodes = [0u64; 16];
+        let mut seen_count = 0usize;
+        for i in 0..pkt_count {
+            let nid = packets[i].tx_node_id;
+            if nid == 0 || seen_nodes[..seen_count].contains(&nid) {
+                continue;
+            }
+            if seen_count < seen_nodes.len() {
+                seen_nodes[seen_count] = nid;
+                seen_count += 1;
+            }
+
+            let mut cohort_mask = BitMask192::empty();
+            let mut cohort_pkts = 0usize;
+            for j in i..pkt_count {
+                if packets[j].tx_node_id == nid {
+                    cohort_mask.set(j);
+                    cohort_pkts += 1;
+                }
+            }
+
+            if cohort_pkts >= full_data_blocks {
+                if let DistillOutcome::DistilledOne {
+                    new_len,
+                    bytes_written,
+                } = self.distill_with_mask(
+                    packets,
+                    pkt_rx_seq,
+                    cur_seq,
+                    pkt_count,
+                    cohort_mask,
+                    false,
+                    k,
+                    sym_words,
+                    bundle_len,
+                    out_buf,
+                    &verify_inner_crc,
+                ) {
+                    return DistillOutcome::DistilledOne {
+                        new_len,
+                        bytes_written,
+                    };
+                }
+            }
+        }
+
+        // Fallback: full mixed-pool Capture + SIC across all packets `0..pkt_count`
+        let mut full_mask = BitMask192::empty();
+        for i in 0..pkt_count {
+            full_mask.set(i);
+        }
+        self.distill_with_mask(
+            packets,
+            pkt_rx_seq,
+            cur_seq,
+            pkt_count,
+            full_mask,
+            true,
+            k,
+            sym_words,
+            bundle_len,
+            out_buf,
+            &verify_inner_crc,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn distill_with_mask<F>(
+        &mut self,
+        packets: &mut [RawPacket; MAX_POOL],
+        pkt_rx_seq: &mut [u16; MAX_POOL],
+        cur_seq: u16,
+        pkt_count: usize,
+        initial_mask: BitMask192,
+        refresh_seq: bool,
+        k: usize,
+        sym_words: usize,
+        bundle_len: usize,
+        out_buf: &mut [u8],
+        verify_inner_crc: &F,
+    ) -> DistillOutcome
+    where
+        F: Fn(&[u8]) -> bool,
+    {
+        let sym_bytes = sym_words * 4;
         let mask_words = (k + 31) >> 5;
         let full_data_blocks = (bundle_len + sym_bytes - 1) / sym_bytes;
 
         self.table.clear_and_seed(k, sym_words, full_data_blocks);
 
-        // `now_pile` starts with all active packets `0..pkt_count` (`QueueConservesPool`)
-        let mut now_pile = BitMask192::empty();
-        for i in 0..pkt_count {
-            now_pile.set(i);
-        }
+        let mut now_pile = initial_mask;
         let mut later_pile = BitMask192::empty();
         let mut priority_pile = BitMask192::empty();
 
         for flush in 0..=MAX_STALL_FLUSHES {
             let start_offset = (flush.wrapping_mul(17).wrapping_add(flush)) % pkt_count;
 
-            // Run peeling waves on `now_pile` until fixpoint (`!progress`)
             loop {
                 let mut progress = false;
 
-                // Pass A: Effective degree-1 singletons (after stripping known padding anchors),
-                // prioritizing `priority_pile` ahead of other packets.
+                // Pass A: Effective degree-1 singletons (after stripping known padding anchors)
                 for pass in 0..2 {
                     for step in 0..pkt_count {
                         let pkt_idx = (start_offset + step) % pkt_count;
@@ -352,7 +443,7 @@ impl DistillerWorkspace {
                     }
                 }
 
-                // Pass B: Effective multi-degree packets (`weight >= 2`), prioritizing `priority_pile`.
+                // Pass B: Effective multi-degree packets (`weight >= 2`)
                 for pass in 0..2 {
                     for step in 0..pkt_count {
                         let pkt_idx = (start_offset + step) % pkt_count;
@@ -416,7 +507,7 @@ impl DistillerWorkspace {
                         full_data_blocks,
                         bundle_len,
                         out_buf,
-                        &verify_inner_crc,
+                        verify_inner_crc,
                     )
                 {
                     let new_len = Self::purge_solved_message(
@@ -437,6 +528,7 @@ impl DistillerWorkspace {
                     if self.gaussian_elimination_step(
                         packets,
                         pkt_count,
+                        &initial_mask,
                         k,
                         mask_words,
                         sym_words,
@@ -453,8 +545,6 @@ impl DistillerWorkspace {
                 break;
             }
 
-            // `flush_preserves_conservation`: evict stalled candidate slots,
-            // keep padding anchors, and prioritize `later_pile` ahead of `now_pile`.
             self.table
                 .evict_stalled_slots(k, sym_words, full_data_blocks, flush);
             priority_pile = later_pile;
@@ -464,25 +554,29 @@ impl DistillerWorkspace {
             later_pile = BitMask192::empty();
         }
 
-        // Refresh cohort arrival timestamps for packets whose blocks currently sit in `table`
-        for pkt_idx in 0..pkt_count {
-            let mut touches_active = false;
-            for mw in 0..mask_words {
-                let mut bits = packets[pkt_idx].coeff.0[mw];
-                while bits != 0 {
-                    let b = (mw << 5) + (bits.trailing_zeros() as usize);
-                    bits &= bits - 1;
-                    if b < full_data_blocks && self.table.counts[b] > 0 {
-                        touches_active = true;
+        if refresh_seq {
+            for pkt_idx in 0..pkt_count {
+                if !initial_mask.test(pkt_idx) {
+                    continue;
+                }
+                let mut touches_active = false;
+                for mw in 0..mask_words {
+                    let mut bits = packets[pkt_idx].coeff.0[mw];
+                    while bits != 0 {
+                        let b = (mw << 5) + (bits.trailing_zeros() as usize);
+                        bits &= bits - 1;
+                        if b < full_data_blocks && self.table.counts[b] > 0 {
+                            touches_active = true;
+                            break;
+                        }
+                    }
+                    if touches_active {
                         break;
                     }
                 }
                 if touches_active {
-                    break;
+                    pkt_rx_seq[pkt_idx] = cur_seq;
                 }
-            }
-            if touches_active {
-                pkt_rx_seq[pkt_idx] = cur_seq;
             }
         }
 
@@ -713,6 +807,7 @@ impl DistillerWorkspace {
         &mut self,
         packets: &[RawPacket; MAX_POOL],
         pkt_count: usize,
+        active_mask: &BitMask192,
         k: usize,
         mask_words: usize,
         sym_words: usize,
@@ -726,6 +821,9 @@ impl DistillerWorkspace {
         let mut row_count = 0usize;
 
         for p_idx in 0..pkt_count {
+            if !active_mask.test(p_idx) {
+                continue;
+            }
             if row_count >= MAX_GE_ROWS {
                 break;
             }
@@ -1117,8 +1215,7 @@ impl DistillerWorkspace {
                         }
                     }
 
-                    if data_terms >= 2 && all_assigned && acc[..sym_words].iter().all(|&w| w == 0)
-                    {
+                    if data_terms >= 2 && all_assigned && acc[..sym_words].iter().all(|&w| w == 0) {
                         score += 1;
                     }
                 }
@@ -1238,7 +1335,6 @@ impl DistillerWorkspace {
     }
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1294,6 +1390,7 @@ mod tests {
     ) -> RawPacket {
         let sym_bytes = sym_words * 4;
         let mut pkt = RawPacket {
+            tx_node_id: 0,
             coeff,
             data: [0u32; MAX_SYM_WORDS],
         };
@@ -1728,7 +1825,7 @@ mod tests {
         let mut recovered = [[0u8; 128]; 4];
         let mut solved_count = 0;
         let encoded_len = bundle_len + crate::packet_header::BUNDLE_CRC32_BYTES;
-    
+
         while pool_len > 0 && solved_count < 4 {
             match ws.distill_step(
                 &mut pool,
@@ -1748,7 +1845,7 @@ mod tests {
                 other => panic!("Stalled at solved_count={solved_count}: {other:?}"),
             }
         }
-    
+
         assert_eq!(solved_count, 4);
         assert_eq!(pool_len, 0);
 

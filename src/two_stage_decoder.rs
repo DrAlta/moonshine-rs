@@ -30,6 +30,7 @@ pub const MAX_BUCKETS: usize = 8;
 /// Raw incoming coded packet stored in the receive arena (`u32`-aligned symbol payload).
 #[derive(Clone, Copy)]
 pub struct RawPacket {
+    pub tx_node_id: u64,
     pub coeff: CoeffMask96,
     pub data: [u32; MAX_SYM_WORDS],
 }
@@ -37,6 +38,7 @@ pub struct RawPacket {
 impl Default for RawPacket {
     fn default() -> Self {
         Self {
+            tx_node_id: 0,
             coeff: CoeffMask96::empty(),
             data: [0; MAX_SYM_WORDS],
         }
@@ -415,6 +417,9 @@ impl TwoStageDecoder {
 
         // Pass 1: Fast 2-packet and 3-packet short cycles involving `last`
         for i in 0..last {
+            if bucket.packets[i].tx_node_id != bucket.packets[last].tx_node_id {
+                continue;
+            }
             let mut pair_coeff = CoeffMask96::empty();
             for w in 0..mask_words {
                 pair_coeff.0[w] = bucket.packets[i].coeff.0[w] ^ bucket.packets[last].coeff.0[w];
@@ -437,6 +442,9 @@ impl TwoStageDecoder {
             }
 
             for j in (i + 1)..last {
+                if bucket.packets[j].tx_node_id != bucket.packets[last].tx_node_id {
+                    continue;
+                }
                 if (0..mask_words).any(|w| pair_coeff.0[w] != bucket.packets[j].coeff.0[w]) {
                     continue;
                 }
@@ -493,10 +501,30 @@ impl TwoStageDecoder {
                 }
             }
 
-            // If `rc` reduced to `0`, `members` is an exact GF(2) `N`-cycle!
             if rc.is_zero(mask_words) && members.count_ones() >= 2 {
                 let is_zero = rd[..sym_words].iter().all(|&w| w == 0);
-                record_cycle(&members, &rd, is_zero);
+                let mut same_sender = true;
+                let mut first_sender = 0u64;
+                for mw in 0..(MAX_POOL / 32) {
+                    let mut bits = members.0[mw];
+                    while bits != 0 {
+                        let idx = (mw << 5) + (bits.trailing_zeros() as usize);
+                        bits &= bits - 1;
+                        let sid = bucket.packets[idx].tx_node_id;
+                        if first_sender == 0 {
+                            first_sender = sid;
+                        } else if sid != first_sender {
+                            same_sender = false;
+                            break;
+                        }
+                    }
+                    if !same_sender {
+                        break;
+                    }
+                }
+                if is_zero || same_sender {
+                    record_cycle(&members, &rd, is_zero);
+                }
             }
         }
 
@@ -705,19 +733,16 @@ mod tests {
             .expect("Expected active bucket for bundle_len = 64");
         assert_eq!(rx.buckets[b_idx].pkt_count, 10);
 
-        // 2. Stream 4 sequential valid bundles (~34 buffered packets each > 96 max_pkt_age)
-        //    through the exact same `bundle_len = 64` bucket so `last_rx_tick` stays fresh.
-        let mut expected_msgs = [[0u8; 128]; 4];
-        for msg_idx in 0..4usize {
+        // 2. Stream 5 sequential valid bundles (~24 buffered packets each -> 120 > 96 max_pkt_age)
+        //    through the exact same bundle_len = 64 bucket so last_rx_tick stays fresh.
+        let mut expected_msgs = [[0u8; 128]; 5];
+        for msg_idx in 0..5usize {
             fill_raw(0x10 + (msg_idx as u8), &mut expected_msgs[msg_idx]);
         }
-
-        let mut recovered = [[0u8; 128]; 4];
+        let mut recovered = [[0u8; 128]; 5];
         let mut decoded_bundles = 0usize;
-
-        for msg_idx in 0..4usize {
+        for msg_idx in 0..5usize {
             let live_node = 0x1111_0000_0000_0000u64 + (msg_idx as u64);
-
             for pork in 0..64u16 {
                 let (len, _) = encode_wire_frame(
                     live_node,
@@ -733,7 +758,7 @@ mod tests {
                     &mut scratch,
                     verify_bundle_crc32,
                     |_, data| {
-                        if decoded_bundles < 4 {
+                        if decoded_bundles < 5 {
                             recovered[decoded_bundles][..data.len()].copy_from_slice(data);
                         }
                         decoded_bundles += 1;
@@ -744,14 +769,13 @@ mod tests {
                 }
             }
         }
-
         assert_eq!(
-            decoded_bundles, 4,
-            "All 4 valid bundles must decode cleanly"
+            decoded_bundles, 5,
+            "All 5 valid bundles must decode cleanly"
         );
-        for m in 0..4 {
+        for m in 0..5 {
             let found =
-                (0..4).any(|r| recovered[r][..bundle_len] == expected_msgs[m][..bundle_len]);
+                (0..5).any(|r| recovered[r][..bundle_len] == expected_msgs[m][..bundle_len]);
             assert!(found, "Valid bundle {m} was not recovered");
         }
 
@@ -789,7 +813,7 @@ mod tests {
         // Note: `pork = 5` maps to block `(5 * stride + offset) % 32`. Ensure we corrupt a
         // packet whose block index is within the 17 active data blocks (`0..17`).
         let mut corrupted_pork = None;
-        for pork in 18..(32u16+18) {
+        for pork in 18..(32u16 + 18) {
             let (len, _) =
                 encode_wire_frame(node_id, pork, 0, &msg, bundle_len, &mut wire).unwrap();
             let (_, _, pkt) = crate::packet_header::decode_wire_frame(&wire[..len]).unwrap();

@@ -387,7 +387,7 @@ pub fn encode_wire_frame(
     let crc_bytes = compute_bundle_crc32(&payload[..bundle_len]).to_le_bytes();
     let encoded_len = bundle_len + BUNDLE_CRC32_BYTES;
     let full_data_blocks = (encoded_len + sizing.sym_bytes - 1) / sizing.sym_bytes;
-   
+
     let coeff = derive_generator_mask(tx_node_id, pork, sizing.k, full_data_blocks);
     let mut payload_words = [0u32; MAX_SYM_WORDS];
 
@@ -436,6 +436,7 @@ pub fn decode_wire_frame(
     }
 
     let mut pkt = RawPacket {
+        tx_node_id: hdr.tx_node_id,
         coeff,
         data: [0u32; MAX_SYM_WORDS],
     };
@@ -491,7 +492,6 @@ mod codec_tests {
                 &wire_buf[..len_a],
                 &mut scratch,
                 verify_bundle_crc32,
-
                 |_, data| {
                     if decoded_total < 2 {
                         recovered[decoded_total][..data.len()].copy_from_slice(data);
@@ -507,7 +507,6 @@ mod codec_tests {
                     &wire_buf[..len_b],
                     &mut scratch,
                     verify_bundle_crc32,
-
                     |_, data| {
                         if decoded_total < 2 {
                             recovered[decoded_total][..data.len()].copy_from_slice(data);
@@ -558,7 +557,6 @@ mod codec_tests {
                 &wire_buf[..frame_len],
                 &mut scratch,
                 verify_bundle_crc32,
-
                 |_, data| {
                     recovered[..data.len()].copy_from_slice(data);
                     decoded = true;
