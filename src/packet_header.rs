@@ -538,19 +538,19 @@ mod codec_tests {
         let mut recovered = [[0u8; 4224]; 2];
         let mut decoded_total = 0;
 
-        // Node A sends ~72 systematic + ~82 coded parity packets (~154 total),
-        // Node B sends ~81 systematic + ~18 coded parity packets (~99 total) -> ~253 <= MAX_POOL (256).
-        // Once Node A distills, its 154 packets are purged, freeing pool space for Node B's tail!
-        for pork in 0..195u16 {
-            // Node A: 25% systematic loss (`pork % 4 == 0`), full coded stream (`pork >= 96`)
-            if !(pork < 96 && pork % 4 == 0) {
+        // True simultaneous two-way collision on 4096 B (K = 96) with ~12% packet loss on both streams
+        // inside MAX_POOL = 384 (`~154 + ~154 = 308 <= 384`).
+        let mut ac = 0;
+        let mut bc = 0;
+        for pork in 0..240u16 {
+            if pork % 8 != 0 {
+                ac += 1;
                 let (len_a, _) =
                     encode_wire_frame(node_a, pork, 0, &msg_a, bundle_len, &mut wire_buf).unwrap();
                 let res_a = rx.push_wire_frame(
                     &wire_buf[..len_a],
                     &mut scratch,
                     verify_bundle_crc32,
-
                     |_, data| {
                         if decoded_total < 2 {
                             recovered[decoded_total][..data.len()].copy_from_slice(data);
@@ -561,15 +561,16 @@ mod codec_tests {
                 assert_ne!(res_a, RxStepOutcome::DroppedPoolFull);
             }
 
-            // Node B: 15% systematic loss (`pork % 7 == 0`), pauses briefly while A purges, then resumes
-            if !(pork < 96 && pork % 7 == 0) && (pork < 114 || decoded_total >= 1) {
+            if
+            /*pork < 38 && */
+            pork % 9 != 0 {
+                bc += 1;
                 let (len_b, _) =
                     encode_wire_frame(node_b, pork, 0, &msg_b, bundle_len, &mut wire_buf).unwrap();
                 let res_b = rx.push_wire_frame(
                     &wire_buf[..len_b],
                     &mut scratch,
                     verify_bundle_crc32,
-
                     |_, data| {
                         if decoded_total < 2 {
                             recovered[decoded_total][..data.len()].copy_from_slice(data);
@@ -587,7 +588,7 @@ mod codec_tests {
 
         assert_eq!(
             decoded_total, 2,
-            "Both colliding 4096 B Tier B (K = 96) bundles must decode"
+            "Both colliding 4096 B Tier B (K = 96) bundles must decode. a count:{ac}, b count:{bc}"
         );
         let got_a = recovered[0][..bundle_len] == msg_a[..bundle_len]
             || recovered[1][..bundle_len] == msg_a[..bundle_len];
@@ -595,7 +596,7 @@ mod codec_tests {
             || recovered[1][..bundle_len] == msg_b[..bundle_len];
         assert!(
             got_a && got_b,
-            "Recovered 4096 B payloads must match msg_a and msg_b"
+            "Recovered 4096 B payloads must match msg_a:{got_a} and msg_b:{got_b}"
         );
     }
 
