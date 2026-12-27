@@ -1,7 +1,12 @@
-use crate::two_stage_decoder::{BitMask192, MAX_K, MAX_POOL, MAX_SYM_WORDS, RawPacket};
+use crate::two_stage_decoder::{
+    BitMask192, CoeffMask96, MAX_K, MAX_POOL, MAX_SYM_WORDS, RawPacket,
+};
 
-/// Maximum candidate slots per source block (`BoundedTable K W 2`).
+/// Maximum candidate slots per source block (`BoundedTable K W 4`).
 pub const MAX_CANDS: usize = 4;
+
+/// Number of `u32` words in `BitMask192` (`MAX_POOL / 32 = 8`).
+const POOL_MASK_WORDS: usize = MAX_POOL / 32;
 
 /// Maximum stall-eviction flushes (`flush_preserves_conservation`) per `distill_step`.
 const MAX_STALL_FLUSHES: usize = 16;
@@ -96,10 +101,11 @@ fn block_matches_padding(
     true
 }
 
-/// Bounded-slot candidate table (`2 × MAX_K` slots).
-/// Mirrors `BoundedTable K W 2` in Lean.
+/// Bounded-slot candidate table (`MAX_CANDS × MAX_K` slots) with per-slot reinforcement counts.
+/// Mirrors `BoundedTable K W 4` in Lean.
 struct BoundedTable {
     slots: [[[u32; MAX_SYM_WORDS]; MAX_CANDS]; MAX_K],
+    support: [[u8; MAX_CANDS]; MAX_K],
     counts: [u8; MAX_K],
 }
 
@@ -107,6 +113,7 @@ impl BoundedTable {
     const fn new() -> Self {
         Self {
             slots: [[[0u32; MAX_SYM_WORDS]; MAX_CANDS]; MAX_K],
+            support: [[0u8; MAX_CANDS]; MAX_K],
             counts: [0u8; MAX_K],
         }
     }
@@ -114,6 +121,7 @@ impl BoundedTable {
     fn clear_and_seed(&mut self, k: usize, sym_words: usize, full_data_blocks: usize) {
         for b in 0..k {
             self.counts[b] = 0;
+            self.support[b] = [0u8; MAX_CANDS];
         }
         // Pre-seed trailing 100%-padded blocks (`full_data_blocks..k`) as immutable anchors
         for b in full_data_blocks..k {
@@ -121,7 +129,69 @@ impl BoundedTable {
             for w in 0..sym_words {
                 self.slots[b][0][w] = pad_word;
             }
+            self.support[b][0] = 255;
             self.counts[b] = 1;
+        }
+    }
+
+    /// Selectively evicts weak/stalled slots on stall flush while preserving high-support
+    /// anchors, rotating which slot is evicted across `flush` passes so dead orphan bursts
+    /// cannot permanently block live streams (`flush_preserves_conservation`).
+    fn evict_stalled_slots(&mut self, k: usize, sym_words: usize, full_data_blocks: usize, flush: usize) {
+        if flush % 4 == 3 {
+            // Every 4th flush, perform a full reset to escape any local trap
+            self.clear_and_seed(k, sym_words, full_data_blocks);
+            return;
+        }
+
+        for b in 0..full_data_blocks {
+            let cnt = self.counts[b] as usize;
+            if cnt == 0 {
+                continue;
+            }
+            if cnt == 1 {
+                // Keep singletons reinforced >= 2; drop uncorroborated singletons on odd flushes
+                if self.support[b][0] < 2 && (flush & 1) == 1 {
+                    self.counts[b] = 0;
+                    self.support[b][0] = 0;
+                }
+                continue;
+            }
+
+            // Pick the lowest-support slot (tie-broken by `flush % cnt`) to vacate
+            let mut victim = flush % cnt;
+            let mut min_sup = self.support[b][victim];
+            for s in 0..cnt {
+                if self.support[b][s] < min_sup {
+                    min_sup = self.support[b][s];
+                    victim = s;
+                }
+            }
+
+            let last = cnt - 1;
+            self.slots[b][victim] = self.slots[b][last];
+            self.support[b][victim] = self.support[b][last];
+            self.support[b][last] = 0;
+            self.counts[b] = last as u8;
+        }
+    }
+
+    /// Strips known deterministic padding blocks (`full_data_blocks..k`) from `(coeff, data)`
+    /// so anchored packets (`anchor_bit = k - 1`) immediately reduce to their true data degree.
+    #[inline]
+    fn strip_known_padding(
+        &self,
+        coeff: &mut CoeffMask96,
+        data: &mut [u32; MAX_SYM_WORDS],
+        k: usize,
+        full_data_blocks: usize,
+        sym_words: usize,
+    ) {
+        for b in full_data_blocks..k {
+            if coeff.test(b) {
+                coeff.clear(b);
+                xor_words_in_place(data, &self.slots[b][0], sym_words);
+            }
         }
     }
 
@@ -138,11 +208,13 @@ impl BoundedTable {
         let cnt = self.counts[b] as usize;
         for s in 0..cnt {
             if words_eq(&self.slots[b][s], cand, sym_words) {
+                self.support[b][s] = self.support[b][s].saturating_add(1);
                 return InsertResult::AlreadyPresent;
             }
         }
         if cnt < MAX_CANDS {
             self.slots[b][cnt] = *cand;
+            self.support[b][cnt] = 1;
             self.counts[b] = (cnt + 1) as u8;
             InsertResult::Inserted
         } else {
@@ -225,14 +297,14 @@ impl DistillerWorkspace {
         let mut priority_pile = BitMask192::empty();
 
         for flush in 0..=MAX_STALL_FLUSHES {
-            let start_offset = (flush.wrapping_mul(13).wrapping_add(flush)) % pkt_count;
+            let start_offset = (flush.wrapping_mul(17).wrapping_add(flush)) % pkt_count;
 
             // Run peeling waves on `now_pile` until fixpoint (`!progress`)
             loop {
                 let mut progress = false;
 
-                // Pass A: Degree-1 singletons (`weight == 1`), prioritizing `priority_pile`
-                // (packets deferred from the previous flush) ahead of other packets.
+                // Pass A: Effective degree-1 singletons (after stripping known padding anchors),
+                // prioritizing `priority_pile` ahead of other packets.
                 for pass in 0..2 {
                     for step in 0..pkt_count {
                         let pkt_idx = (start_offset + step) % pkt_count;
@@ -242,12 +314,23 @@ impl DistillerWorkspace {
                         if (pass == 0) != priority_pile.test(pkt_idx) {
                             continue;
                         }
-                        if packets[pkt_idx].coeff.weight(mask_words) != 1 {
+
+                        let mut eff_coeff = packets[pkt_idx].coeff;
+                        let mut eff_data = packets[pkt_idx].data;
+                        self.table.strip_known_padding(
+                            &mut eff_coeff,
+                            &mut eff_data,
+                            k,
+                            full_data_blocks,
+                            sym_words,
+                        );
+                        if eff_coeff.weight(mask_words) > 1 {
                             continue;
                         }
 
-                        match self.try_peel_packet(
-                            &packets[pkt_idx],
+                        match self.try_peel_reduced(
+                            &eff_coeff,
+                            &eff_data,
                             k,
                             mask_words,
                             sym_words,
@@ -269,7 +352,7 @@ impl DistillerWorkspace {
                     }
                 }
 
-                // Pass B: Multi-degree packets (`weight >= 2`), prioritizing `priority_pile` first.
+                // Pass B: Effective multi-degree packets (`weight >= 2`), prioritizing `priority_pile`.
                 for pass in 0..2 {
                     for step in 0..pkt_count {
                         let pkt_idx = (start_offset + step) % pkt_count;
@@ -279,12 +362,23 @@ impl DistillerWorkspace {
                         if (pass == 0) != priority_pile.test(pkt_idx) {
                             continue;
                         }
-                        if packets[pkt_idx].coeff.weight(mask_words) < 2 {
+
+                        let mut eff_coeff = packets[pkt_idx].coeff;
+                        let mut eff_data = packets[pkt_idx].data;
+                        self.table.strip_known_padding(
+                            &mut eff_coeff,
+                            &mut eff_data,
+                            k,
+                            full_data_blocks,
+                            sym_words,
+                        );
+                        if eff_coeff.weight(mask_words) < 2 {
                             continue;
                         }
 
-                        match self.try_peel_packet(
-                            &packets[pkt_idx],
+                        match self.try_peel_reduced(
+                            &eff_coeff,
+                            &eff_data,
                             k,
                             mask_words,
                             sym_words,
@@ -340,20 +434,6 @@ impl DistillerWorkspace {
                 }
 
                 if !progress {
-                    let filled_blocks = self.table.counts[..full_data_blocks]
-                        .iter()
-                        .filter(|&&c| c > 0)
-                        .count();
-                    let full_blocks = self.table.counts[..full_data_blocks]
-                        .iter()
-                        .filter(|&&c| c == MAX_CANDS as u8)
-                        .count();
-                    println!(
-                        "[distill_step] flush={flush} pkt_count={pkt_count} filled={filled_blocks}/{full_data_blocks} saturated={full_blocks} now={} later={}",
-                        now_pile.count_ones(),
-                        later_pile.count_ones()
-                    );
-
                     if self.gaussian_elimination_step(
                         packets,
                         pkt_count,
@@ -363,7 +443,6 @@ impl DistillerWorkspace {
                         full_data_blocks,
                         bundle_len,
                     ) {
-                        println!("[distill_step]   -> GE solved a new block, resuming peeling");
                         continue;
                     }
                     break;
@@ -374,11 +453,12 @@ impl DistillerWorkspace {
                 break;
             }
 
-            // `flush_preserves_conservation`: clear stalled `BoundedTable` candidates,
-            // re-seed padding anchors, and prioritize `later_pile` ahead of `now_pile`.
-            self.table.clear_and_seed(k, sym_words, full_data_blocks);
+            // `flush_preserves_conservation`: evict stalled candidate slots,
+            // keep padding anchors, and prioritize `later_pile` ahead of `now_pile`.
+            self.table
+                .evict_stalled_slots(k, sym_words, full_data_blocks, flush);
             priority_pile = later_pile;
-            for w in 0..6 {
+            for w in 0..POOL_MASK_WORDS {
                 now_pile.0[w] |= later_pile.0[w];
             }
             later_pile = BitMask192::empty();
@@ -409,11 +489,13 @@ impl DistillerWorkspace {
         DistillOutcome::NeedMoreSymbols
     }
 
-    /// Peels a single unknown block from `pkt` (`peel_step_sound`), or checks whether
-    /// an all-populated multi-block packet is already explained by `table`.
-    fn try_peel_packet(
+    /// Peels a single unknown block from an anchor-stripped packet (`peel_step_sound`),
+    /// or checks whether an all-populated multi-block packet is already explained by `table`.
+    #[allow(clippy::too_many_arguments)]
+    fn try_peel_reduced(
         &mut self,
-        pkt: &RawPacket,
+        coeff: &CoeffMask96,
+        data: &[u32; MAX_SYM_WORDS],
         k: usize,
         mask_words: usize,
         sym_words: usize,
@@ -424,7 +506,7 @@ impl DistillerWorkspace {
         let mut active_len = 0usize;
 
         for mw in 0..mask_words {
-            let mut bits = pkt.coeff.0[mw];
+            let mut bits = coeff.0[mw];
             while bits != 0 {
                 let b = (mw << 5) + (bits.trailing_zeros() as usize);
                 bits &= bits - 1;
@@ -442,7 +524,7 @@ impl DistillerWorkspace {
         // Degree-1 singleton packet
         if active_len == 1 {
             let target = active[0];
-            return match self.table.insert(target, &pkt.data, sym_words, bundle_len) {
+            return match self.table.insert(target, data, sym_words, bundle_len) {
                 InsertResult::Inserted
                 | InsertResult::AlreadyPresent
                 | InsertResult::InvalidPadding => PeelOutcome::Consumed,
@@ -463,18 +545,16 @@ impl DistillerWorkspace {
             return PeelOutcome::Unresolved;
         }
 
-        // Cap combinatorial expansion (`2^(active_len - 1) <= 32`) on high-degree packets
-        if active_len > 6 {
+        // Cap combinatorial expansion (`4^(active_len - 1) <= 64` for `active_len <= 4`)
+        if active_len > 4 {
             return PeelOutcome::Unresolved;
         }
 
         if empty_count == 0 {
-            if self.packet_explained_by_table(pkt, &active[..active_len], sym_words) {
+            if self.packet_explained_by_table(data, &active[..active_len], sym_words) {
                 return PeelOutcome::Consumed;
             }
 
-            // For low-degree packets (`active_len <= 3`, i.e., <= 2 neighbor blocks -> <= 16 combos),
-            // peel missing colliding candidates into any `target` with free slots (`counts < MAX_CANDS`).
             if active_len > 3 {
                 return PeelOutcome::Unresolved;
             }
@@ -500,9 +580,9 @@ impl DistillerWorkspace {
                     }
                 }
 
-                let num_combos = 1usize << (known_len * 2); // up to 4 slots per neighbor (`4^2 = 16`)
+                let num_combos = 1usize << (known_len * 2);
                 for mut combo in 0..num_combos {
-                    let mut candidate = pkt.data;
+                    let mut candidate = *data;
                     let mut valid_combo = true;
                     for &block_idx in &known[..known_len] {
                         let cnt = self.table.counts[block_idx] as usize;
@@ -540,12 +620,13 @@ impl DistillerWorkspace {
         }
 
         // `empty_count == 1`: peel the single unknown block `target = single_empty_target`
+        // across ALL populated candidate slots (`0..cnt`) of its known neighbors.
         let target = single_empty_target;
         if target >= full_data_blocks {
             return PeelOutcome::Consumed;
         }
 
-        let mut known = [0usize; 6];
+        let mut known = [0usize; 3];
         let mut known_len = 0usize;
         for &b in &active[..active_len] {
             if b != target {
@@ -557,18 +638,26 @@ impl DistillerWorkspace {
         let mut any_inserted = false;
         let mut saw_slot_full = false;
 
-        let num_combos = 1usize << known_len;
-        for combo in 0..num_combos {
-            let mut candidate = pkt.data;
-            for (bit_pos, &block_idx) in known[..known_len].iter().enumerate() {
-                let slot_choice = (combo >> bit_pos) & 1;
+        let num_combos = 1usize << (known_len * 2);
+        for mut combo in 0..num_combos {
+            let mut candidate = *data;
+            let mut valid_combo = true;
+            for &block_idx in &known[..known_len] {
                 let cnt = self.table.counts[block_idx] as usize;
-                let slot_idx = slot_choice.min(cnt - 1);
+                let slot_idx = combo & 3;
+                combo >>= 2;
+                if slot_idx >= cnt {
+                    valid_combo = false;
+                    break;
+                }
                 xor_words_in_place(
                     &mut candidate,
                     &self.table.slots[block_idx][slot_idx],
                     sym_words,
                 );
+            }
+            if !valid_combo {
+                continue;
             }
 
             match self.table.insert(target, &candidate, sym_words, bundle_len) {
@@ -589,29 +678,37 @@ impl DistillerWorkspace {
 
     fn packet_explained_by_table(
         &self,
-        pkt: &RawPacket,
+        data: &[u32; MAX_SYM_WORDS],
         active: &[usize],
         sym_words: usize,
     ) -> bool {
-        let num_combos = 1usize << active.len();
-        for combo in 0..num_combos {
+        if active.len() > 4 {
+            return false;
+        }
+        let num_combos = 1usize << (active.len() * 2);
+        for mut combo in 0..num_combos {
             let mut acc = [0u32; MAX_SYM_WORDS];
-            for (bit_pos, &block_idx) in active.iter().enumerate() {
-                let slot_choice = (combo >> bit_pos) & 1;
+            let mut valid_combo = true;
+            for &block_idx in active {
                 let cnt = self.table.counts[block_idx] as usize;
-                let slot_idx = slot_choice.min(cnt - 1);
+                let slot_idx = combo & 3;
+                combo >>= 2;
+                if slot_idx >= cnt {
+                    valid_combo = false;
+                    break;
+                }
                 xor_words_in_place(&mut acc, &self.table.slots[block_idx][slot_idx], sym_words);
             }
-            if words_eq(&acc, &pkt.data, sym_words) {
+            if valid_combo && words_eq(&acc, data, sym_words) {
                 return true;
             }
         }
         false
     }
 
-    /// GF(2) Gauss-Jordan elimination fallback over residual equations (after substituting
-    /// 1-slot confirmed candidates in `table`). Any row reduced to weight 1 inserts a new
-    /// candidate block into `table` and restarts peeling (`progress = true`).
+    /// Fast pairwise weight-1 cancellation + GF(2) Gauss-Jordan elimination fallback over
+    /// residual equations (after substituting known padding and 1-slot confirmed candidates).
+    #[allow(clippy::too_many_arguments)]
     fn gaussian_elimination_step(
         &mut self,
         packets: &[RawPacket; MAX_POOL],
@@ -623,8 +720,9 @@ impl DistillerWorkspace {
         bundle_len: usize,
     ) -> bool {
         const MAX_GE_ROWS: usize = 128;
-        let mut rem_coeff = [crate::two_stage_decoder::CoeffMask96::empty(); MAX_GE_ROWS];
+        let mut rem_coeff = [CoeffMask96::empty(); MAX_GE_ROWS];
         let mut rem_data = [[0u32; MAX_SYM_WORDS]; MAX_GE_ROWS];
+        let mut rem_weight = [0usize; MAX_GE_ROWS];
         let mut row_count = 0usize;
 
         for p_idx in 0..pkt_count {
@@ -633,24 +731,65 @@ impl DistillerWorkspace {
             }
             let mut rc = packets[p_idx].coeff;
             let mut rd = packets[p_idx].data;
+            self.table
+                .strip_known_padding(&mut rc, &mut rd, k, full_data_blocks, sym_words);
 
             for mw in 0..mask_words {
                 let mut bits = rc.0[mw];
                 while bits != 0 {
                     let b = (mw << 5) + (bits.trailing_zeros() as usize);
                     bits &= bits - 1;
-                    if b < k && self.table.counts[b] == 1 {
+                    if b < full_data_blocks && self.table.counts[b] == 1 {
                         rc.clear(b);
                         xor_words_in_place(&mut rd, &self.table.slots[b][0], sym_words);
                     }
                 }
             }
 
-            if !rc.is_zero(mask_words) {
+            let w = rc.weight(mask_words);
+            if w > 0 {
                 rem_coeff[row_count] = rc;
                 rem_data[row_count] = rd;
+                rem_weight[row_count] = w;
                 row_count += 1;
             }
+        }
+
+        // Fast-path (`Step 1.5`): pairwise weight-1 cancellation before O(K^3) Gauss-Jordan
+        let mut any_inserted = false;
+        for i in 0..row_count {
+            let wi = rem_weight[i];
+            if wi < 2 {
+                continue;
+            }
+            for j in (i + 1)..row_count {
+                let wj = rem_weight[j];
+                if wj < 2 || wi.abs_diff(wj) != 1 {
+                    continue;
+                }
+                let mut diff = CoeffMask96::empty();
+                for mw in 0..mask_words {
+                    diff.0[mw] = rem_coeff[i].0[mw] ^ rem_coeff[j].0[mw];
+                }
+                if diff.weight(mask_words) != 1 {
+                    continue;
+                }
+                let target = diff.first_set(mask_words).unwrap();
+                if target >= full_data_blocks {
+                    continue;
+                }
+                let mut derived = rem_data[i];
+                xor_words_in_place(&mut derived, &rem_data[j], sym_words);
+                if matches!(
+                    self.table.insert(target, &derived, sym_words, bundle_len),
+                    InsertResult::Inserted
+                ) {
+                    any_inserted = true;
+                }
+            }
+        }
+        if any_inserted {
+            return true;
         }
 
         // Forward elimination
@@ -674,7 +813,6 @@ impl DistillerWorkspace {
         }
 
         // Back-substitution & extraction of weight-1 solved blocks
-        let mut any_inserted = false;
         for col in (0..full_data_blocks).rev() {
             let Some(p_row) = pivot_row_for_col[col] else {
                 continue;
@@ -705,8 +843,9 @@ impl DistillerWorkspace {
     }
 
     /// Hub-ordered constraint-propagation DFS (`assemble_and_validate`):
-    /// Orders blocks by parity-equation degree, seeds the highest-degree hub block,
-    /// propagates unit equations (`unassigned_count == 1`), and validates via `verify_inner_crc`.
+    /// Strips known padding anchors, orders blocks by parity-equation degree, seeds the
+    /// highest-degree hub block, propagates unit equations (`unassigned_count == 1`), and
+    /// validates via `verify_inner_crc`.
     #[allow(clippy::too_many_arguments)]
     fn assemble_and_validate<F>(
         &self,
@@ -725,11 +864,15 @@ impl DistillerWorkspace {
     {
         let mut block_deg = [0u16; MAX_K];
         for p_idx in 0..pkt_count {
-            if packets[p_idx].coeff.weight(mask_words) < 2 {
+            let mut eff_coeff = packets[p_idx].coeff;
+            for b in full_data_blocks..k {
+                eff_coeff.clear(b);
+            }
+            if eff_coeff.weight(mask_words) < 2 {
                 continue;
             }
             for mw in 0..mask_words {
-                let mut bits = packets[p_idx].coeff.0[mw];
+                let mut bits = eff_coeff.0[mw];
                 while bits != 0 {
                     let b = (mw << 5) + (bits.trailing_zeros() as usize);
                     bits &= bits - 1;
@@ -782,9 +925,6 @@ impl DistillerWorkspace {
             ) {
                 return true;
             }
-            println!(
-                "[assemble] hub_block={hub_block} hub_cnt={hub_cnt} seed_slot={seed_slot} nodes={nodes}"
-            );
         }
 
         false
@@ -809,7 +949,7 @@ impl DistillerWorkspace {
     where
         F: Fn(&[u8]) -> bool,
     {
-        const MAX_BRANCH_NODES: usize = 65536;
+        const MAX_BRANCH_NODES: usize = 256;
         if *nodes >= MAX_BRANCH_NODES {
             return false;
         }
@@ -822,12 +962,10 @@ impl DistillerWorkspace {
             changed = false;
             satisfied_eqs = 0;
             for p_idx in 0..pkt_count {
-                if packets[p_idx].coeff.weight(mask_words) < 2 {
-                    continue;
-                }
                 let mut unassigned_b = None;
                 let mut unassigned_count = 0usize;
                 let mut expected = packets[p_idx].data;
+                let mut data_terms = 0usize;
 
                 for mw in 0..mask_words {
                     let mut bits = packets[p_idx].coeff.0[mw];
@@ -836,6 +974,9 @@ impl DistillerWorkspace {
                         bits &= bits - 1;
                         if b >= k {
                             continue;
+                        }
+                        if b < full_data_blocks {
+                            data_terms += 1;
                         }
                         if let Some(s) = assigned[b] {
                             xor_words_in_place(
@@ -848,6 +989,10 @@ impl DistillerWorkspace {
                             unassigned_count += 1;
                         }
                     }
+                }
+
+                if data_terms < 2 {
+                    continue;
                 }
 
                 if unassigned_count == 0 {
@@ -868,8 +1013,6 @@ impl DistillerWorkspace {
             }
         }
 
-        // General branch-and-bound pruning: once >= 4 blocks are assigned, a genuine stream
-        // must satisfy at least 1 multi-block parity equation (`satisfied_eqs >= 1`).
         let assigned_count = assigned[..full_data_blocks]
             .iter()
             .filter(|a| a.is_some())
@@ -877,17 +1020,13 @@ impl DistillerWorkspace {
         if assigned_count >= 4 && satisfied_eqs == 0 {
             return false;
         }
-   
+
         // Connected-component MRV: pick an unassigned block `b` from a multi-block packet with
-        // minimal `u_cnt >= 2`, strongly preferring packets that already touch >= 1 assigned
-        // data block other than `hub_block` so search expands along a single stream's parity graph.
+        // minimal `u_cnt >= 1`, strongly preferring packets touching `>= 2` assigned data blocks.
         let mut best_block = None;
         let mut best_score = usize::MAX;
 
         for p_idx in 0..pkt_count {
-            if packets[p_idx].coeff.weight(mask_words) < 2 {
-                continue;
-            }
             let mut u_cnt = 0usize;
             let mut assigned_data_cnt = 0usize;
             let mut first_u = None;
@@ -911,8 +1050,7 @@ impl DistillerWorkspace {
                 }
             }
 
-            if u_cnt >= 1 {
-                // Score: prioritize packets touching >= 2 assigned data blocks (`hub` + >= 1 stream block)
+            if u_cnt >= 1 && (u_cnt + assigned_data_cnt) >= 2 {
                 let penalty = if assigned_data_cnt >= 2 { 0 } else { 100 };
                 let score = penalty + u_cnt;
                 if score < best_score {
@@ -932,23 +1070,20 @@ impl DistillerWorkspace {
                 .find(|&b| assigned[b].is_none())
         });
 
-
         if let Some(b) = next_unassigned {
             let cnt = self.table.counts[b] as usize;
 
-            // Value-ordering heuristic (LCV / Max-Satisfied-Equations):
-            // Score each candidate slot `0..cnt` by how many multi-block parity equations
-            // become completely satisfied (`unassigned_count == 0 && expected == 0`) if `b = slot`.
             let mut slot_order = [0u8; MAX_CANDS];
             let mut slot_score = [0u16; MAX_CANDS];
             for s in 0..cnt {
                 slot_order[s] = s as u8;
                 let mut score = 0u16;
                 for p_idx in 0..pkt_count {
-                    if !packets[p_idx].coeff.test(b) || packets[p_idx].coeff.weight(mask_words) < 2 {
+                    if !packets[p_idx].coeff.test(b) {
                         continue;
                     }
                     let mut all_assigned = true;
+                    let mut data_terms = 0usize;
                     let mut acc = packets[p_idx].data;
                     xor_words_in_place(&mut acc, &self.table.slots[b][s], sym_words);
 
@@ -957,7 +1092,13 @@ impl DistillerWorkspace {
                         while bits != 0 {
                             let ob = (mw << 5) + (bits.trailing_zeros() as usize);
                             bits &= bits - 1;
-                            if ob == b || ob >= k {
+                            if ob >= k {
+                                continue;
+                            }
+                            if ob < full_data_blocks {
+                                data_terms += 1;
+                            }
+                            if ob == b {
                                 continue;
                             }
                             if let Some(os) = assigned[ob] {
@@ -976,14 +1117,14 @@ impl DistillerWorkspace {
                         }
                     }
 
-                    if all_assigned && acc[..sym_words].iter().all(|&w| w == 0) {
+                    if data_terms >= 2 && all_assigned && acc[..sym_words].iter().all(|&w| w == 0)
+                    {
                         score += 1;
                     }
                 }
                 slot_score[s] = score;
             }
 
-            // Sort `slot_order[..cnt]` descending by `slot_score`
             for i in 1..cnt {
                 let ord_key = slot_order[i];
                 let sc_key = slot_score[i];
@@ -1096,6 +1237,7 @@ impl DistillerWorkspace {
         len
     }
 }
+
 
 #[cfg(test)]
 mod tests {

@@ -754,7 +754,7 @@ mod tests {
                 (0..4).any(|r| recovered[r][..bundle_len] == expected_msgs[m][..bundle_len]);
             assert!(found, "Valid bundle {m} was not recovered");
         }
-/*
+
         // 3. After >96 subsequent packets have arrived in the bucket, all 7 dead orphan
         //    packets must have been evicted and the bucket reset to inactive (`pkt_count == 0`).
         assert_eq!(
@@ -765,7 +765,6 @@ mod tests {
             !rx.buckets[b_idx].active,
             "Bucket must reset to inactive once all valid bundles decode and orphans expire"
         );
-*/
     }
 
     #[test]
