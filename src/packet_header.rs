@@ -48,8 +48,8 @@ pub enum HeaderError {
 pub const TIER_A_K: usize = 32;
 pub const TIER_A_MAX_LEN: usize = 1024;
 
-/// Tier B (`1025..=4096` bytes): `K = 90` source blocks (`[u32; 3]` 96-bit register mask).
-pub const TIER_B_K: usize = 90;
+/// Tier B (`1025..=4096` bytes): `K = 96` source blocks (`[u32; 3]` 96-bit register mask).
+pub const TIER_B_K: usize = 96;
 
 /// Sizing parameters derived deterministically from `bundle_len` (`1..=4096`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -101,13 +101,7 @@ pub fn verify_bundle_crc32(encoded_buf: &[u8]) -> bool {
 /// application bytes), accounting for the mandatory 4-byte trailing CRC-32 (`encoded_len = bundle_len + 4`, `5..=4100` B):
 ///
 /// * **Tier A (`encoded_len` `5..=1024` B -> `bundle_len` `1..=1020` B, `K = 32`):**
-///   * `1..=124` B payload (`5..=128` B encoded)     -> `sym_bytes = 4`  (`1` word)
-///   * `125..=252` B payload (`129..=256` B encoded)  -> `sym_bytes = 8`  (`2` words)
-///   * `253..=508` B payload (`257..=512` B encoded)  -> `sym_bytes = 16` (`4` words)
-///   * `509..=1020` B payload (`513..=1024` B encoded) -> `sym_bytes = 32` (`8` words)
-/// * **Tier B (`encoded_len` `1025..=4100` B -> `bundle_len` `1021..=4096` B, `K = 90`):**
-///   * `sym_bytes = ceil((bundle_len + 4) / 90)` rounded up to the next 4-byte (`u32`) multiple
-///     (`12..=48` bytes -> `3..=12` words; `4096 + 4 = 4100` B -> `48` bytes / `12` words).
+/// * **Tier B (`encoded_len` `1025..=4100` B -> `bundle_len` `1021..=4096` B, `K = 96`):**
 #[inline]
 pub const fn derive_sizing(bundle_len: usize) -> Option<SizingParams> {
     if bundle_len == 0 || bundle_len > MAX_BUNDLE_LEN {
@@ -116,15 +110,16 @@ pub const fn derive_sizing(bundle_len: usize) -> Option<SizingParams> {
 
     let encoded_len = bundle_len + BUNDLE_CRC32_BYTES;
 
-    if encoded_len <= TIER_A_MAX_LEN {
-        let sym_words = if encoded_len <= 128 {
-            1 // 4 bytes
-        } else if encoded_len <= 256 {
-            2 // 8 bytes
-        } else if encoded_len <= 512 {
-            4 // 16 bytes
+    // Require at least 1 full deterministic padding block (`<= 31 * 32 = 992 B` in Tier A)
+    if encoded_len <= 31 * 32 {
+        let sym_words = if encoded_len <= 31 * 4 {
+            1 // 4 bytes (`full_data_blocks <= 31`, block 31 is always padding)
+        } else if encoded_len <= 31 * 8 {
+            2 // 8 bytes (`full_data_blocks <= 31`, block 31 is always padding)
+        } else if encoded_len <= 31 * 16 {
+            4 // 16 bytes (`full_data_blocks <= 31`, block 31 is always padding)
         } else {
-            8 // 32 bytes
+            8 // 32 bytes (`full_data_blocks <= 31`, block 31 is always padding)
         };
         Some(SizingParams {
             k: TIER_A_K,
@@ -132,8 +127,9 @@ pub const fn derive_sizing(bundle_len: usize) -> Option<SizingParams> {
             sym_bytes: sym_words * 4,
         })
     } else {
-        // Minimum bytes per block for K = 90 over `bundle_len + 4`, rounded up to a u32 boundary
-        let min_bytes = (encoded_len + TIER_B_K - 1) / TIER_B_K;
+        // Divide by `TIER_B_K - 1` (`95`) so block `95` is ALWAYS 100% deterministic padding
+        // (`ceil(4100 / 95) = 44 B` -> still fits inside `11` words at `4096 B`!)
+        let min_bytes = (encoded_len + (TIER_B_K - 1) - 1) / (TIER_B_K - 1);
         let sym_words = (min_bytes + 3) >> 2;
         Some(SizingParams {
             k: TIER_B_K,
@@ -248,14 +244,14 @@ impl PacketHeader {
         Self::decode_words([w0, w1, w2])
     }
 
-    /// Derives `(SizingParams, CoeffMask96)` directly from `self.bundle_len`, `self.tx_node_id`,
-    /// and `self.pork` using the Two-Tier Sizing Grid.
     pub fn generator_mask(&self) -> Result<(SizingParams, CoeffMask96), HeaderError> {
         let sizing =
             derive_sizing(self.bundle_len as usize).ok_or(HeaderError::InvalidBundleLen)?;
+        let encoded_len = (self.bundle_len as usize) + BUNDLE_CRC32_BYTES;
+        let full_data_blocks = (encoded_len + sizing.sym_bytes - 1) / sizing.sym_bytes;
         Ok((
             sizing,
-            derive_generator_mask(self.tx_node_id, self.pork, sizing.k),
+            derive_generator_mask(self.tx_node_id, self.pork, sizing.k, full_data_blocks),
         ))
     }
 }
@@ -270,79 +266,77 @@ const fn splitmix64(state: &mut u64) -> u64 {
     z ^ (z >> 31)
 }
 
-/// Deterministically derives the `CoeffMask96` source-block generator mask (`0..k`) from:
-/// * `tx_node_id` (`u64` salt)
-/// * `pork` (`u16` 12-bit nonce, `0..=4095`)
-/// * `k` (`usize` source block count derived from `bundle_len`, `1..=MAX_K`)
-///
-/// ### Degree Schedule
-/// * **`pork < k` (Systematic Phase):** Emits pseudorandomly permuted degree-1 systematic
-///   blocks (`weight == 1`) so receivers get immediate uncoded anchors first.
-/// * **`pork >= k` (Coded Fountain Phase):** Samples sparse low-degree combinations
-///   (`deg = 2` ~55%, `deg = 3` ~35%, `deg = 4` ~10%, capped at `k`) optimized for
-///   iterative candidate peeling and GF(2) row cancellation.
-pub fn derive_generator_mask(tx_node_id: u64, pork: u16, k: usize) -> CoeffMask96 {
-    debug_assert!((1..=MAX_K).contains(&k));
+pub fn derive_generator_mask(
+    tx_node_id: u64,
+    pork: u16,
+    k: usize,
+    full_data_blocks: usize,
+) -> CoeffMask96 {
+    debug_assert!((2..=MAX_K).contains(&k));
+    debug_assert!((1..k).contains(&full_data_blocks));
     debug_assert!(pork <= PORK_MASK);
 
     let mut mask = CoeffMask96::empty();
     let p = (pork & PORK_MASK) as usize;
+    let anchor_bit = k - 1;
+    let crc_block = full_data_blocks - 1;
 
-    // Seed PRNG state from 64-bit `tx_node_id` (salt) + 12-bit `pork` (nonce)
-    let mut rng_state = tx_node_id ^ ((p as u64).wrapping_mul(0xD6E8_FEB8_6659_FD93));
+    // Phase 0 (`p == 0`): Anchored CRC-32 hub seed (`{crc_block, anchor_bit}`)
+    if p == 0 {
+        mask.set(crc_block);
+        mask.set(anchor_bit);
+        return mask;
+    }
 
-    if p < k {
-        // Systematic phase: bijective affine permutation `(p * stride + offset) mod k`
-        // guarantees every source block `0..k` is emitted once in the first `k` packets
-        // with no duplicates, in a node-specific order.
-        let mut stride = ((splitmix64(&mut rng_state) as usize) % k).max(1);
-        while gcd(stride, k) != 1 {
-            stride = (stride % k) + 1;
-        }
-        // Re-seed from `tx_node_id` alone for `stride` and `offset` so all `p < k` share
-        // the exact same bijective permutation!
+    // Phase 1 (`1 <= p <= crc_block`): Node-unique Hamiltonian chain over all `crc_block`
+    // pure data blocks (`0..crc_block`), rooted at `crc_block` and anchored by `anchor_bit`.
+    if p <= crc_block && crc_block > 0 {
         let mut perm_seed = tx_node_id ^ 0xA5A5_5A5A_1234_5678;
-        let mut node_stride = ((splitmix64(&mut perm_seed) as usize) % k).max(1);
-        while gcd(node_stride, k) != 1 {
-            node_stride = (node_stride % k) + 1;
+        let mut node_stride = ((splitmix64(&mut perm_seed) as usize) % crc_block).max(1);
+        while gcd(node_stride, crc_block) != 1 {
+            node_stride = (node_stride % crc_block) + 1;
         }
-        let node_offset = (splitmix64(&mut perm_seed) as usize) % k;
-        let block_id = (p.wrapping_mul(node_stride).wrapping_add(node_offset)) % k;
-        mask.set(block_id);
+        let node_offset = (splitmix64(&mut perm_seed) as usize) % crc_block;
+
+        let curr_block = (p - 1).wrapping_mul(node_stride).wrapping_add(node_offset) % crc_block;
+        let prev_block = if p == 1 {
+            crc_block
+        } else {
+            (p - 2).wrapping_mul(node_stride).wrapping_add(node_offset) % crc_block
+        };
+
+        mask.set(prev_block);
+        mask.set(curr_block);
+        mask.set(anchor_bit);
         return mask;
     }
 
-    // Coded fountain phase (`p >= k`): sparse degree distribution (`2`, `3`, or `4`)
-    if k == 1 {
-        mask.set(0);
+    // Phase 2 (`p == full_data_blocks`): Global parity check across all `0..full_data_blocks` + anchor
+    if p == full_data_blocks {
+        for b in 0..full_data_blocks {
+            mask.set(b);
+        }
+        mask.set(anchor_bit);
         return mask;
     }
+
+    // Phase 3 (`p > full_data_blocks`): Sparse cross-chord fountain equations anchored to
+    // `anchor_bit` + `crc_block` over active data blocks `0..full_data_blocks`.
+    let mut rng_state = tx_node_id ^ ((p as u64).wrapping_mul(0xD6E8_FEB8_6659_FD93));
+    mask.set(anchor_bit);
+    mask.set(crc_block);
 
     let r_deg = (splitmix64(&mut rng_state) & 0xFF) as u8;
-    let target_deg = if k <= 32 {
-        if r_deg < 90 {
-            2 // ~35% degree-2 bridges for instant O(K) cascade
-        } else if r_deg < 195 {
-            3 // ~41% degree-3
-        } else {
-            4 // ~24% degree-4
-        }
+    let total_deg = if r_deg < 170 {
+        4 // ~66%: anchor + crc_block + 2 data blocks
     } else {
-        if r_deg < 90 {
-            4 // ~35%
-        } else if r_deg < 175 {
-            5 // ~33%
-        } else if r_deg < 230 {
-            6 // ~22%
-        } else {
-            8 // ~10%
-        }
+        5 // ~34%: anchor + crc_block + 3 data blocks
     }
-    .min(k);
+    .min(full_data_blocks + 1);
 
     let mask_words = (k + 31) >> 5;
-    while mask.weight(mask_words) < target_deg {
-        let bit = (splitmix64(&mut rng_state) as usize) % k;
+    while mask.weight(mask_words) < total_deg {
+        let bit = (splitmix64(&mut rng_state) as usize) % full_data_blocks;
         mask.set(bit);
     }
 
@@ -392,8 +386,9 @@ pub fn encode_wire_frame(
 
     let crc_bytes = compute_bundle_crc32(&payload[..bundle_len]).to_le_bytes();
     let encoded_len = bundle_len + BUNDLE_CRC32_BYTES;
-
-    let coeff = derive_generator_mask(tx_node_id, pork, sizing.k);
+    let full_data_blocks = (encoded_len + sizing.sym_bytes - 1) / sizing.sym_bytes;
+   
+    let coeff = derive_generator_mask(tx_node_id, pork, sizing.k, full_data_blocks);
     let mut payload_words = [0u32; MAX_SYM_WORDS];
 
     for block_id in 0..sizing.k {
@@ -461,54 +456,16 @@ pub fn decode_wire_frame(
 mod codec_tests {
     use super::*;
     use crate::two_stage_decoder::{RxStepOutcome, TwoStageDecoder};
-    
-        fn make_raw_payload(seed: u8, bundle_len: usize, buf: &mut [u8]) {
-            for i in 0..bundle_len {
-                buf[i] = seed
-                    .wrapping_mul(37)
-                    .wrapping_add((i as u8).wrapping_mul(13))
-                    ^ ((i >> 2) as u8);
-            }
-        }
-    
-    fn test_crc32(data: &[u8]) -> u32 {
-        let mut crc = 0xFFFF_FFFFu32;
-        for &byte in data {
-            crc ^= byte as u32;
-            for _ in 0..8 {
-                if (crc & 1) != 0 {
-                    crc = (crc >> 1) ^ 0xEDB8_8320;
-                } else {
-                    crc >>= 1;
-                }
-            }
-        }
-        !crc
-    }
 
-    fn make_crc_payload(seed: u8, total_len: usize, buf: &mut [u8]) {
-        let body_len = total_len - 4;
-        for i in 0..body_len {
+    fn make_raw_payload(seed: u8, bundle_len: usize, buf: &mut [u8]) {
+        for i in 0..bundle_len {
             buf[i] = seed
                 .wrapping_mul(37)
                 .wrapping_add((i as u8).wrapping_mul(13))
                 ^ ((i >> 2) as u8);
         }
-        let crc = test_crc32(&buf[..body_len]).to_le_bytes();
-        buf[body_len..total_len].copy_from_slice(&crc);
     }
 
-    fn verify_crc_payload(data: &[u8]) -> bool {
-        if data.len() < 4 {
-            return false;
-        }
-        let body_len = data.len() - 4;
-        let expected = u32::from_le_bytes(data[body_len..].try_into().unwrap());
-        test_crc32(&data[..body_len]) == expected
-    }
-
-    #[cfg(feature = "hell_tests")]
-    #[cfg(feature = "hell_tests")]
     #[test]
     fn test_end_to_end_tier_a_two_way_wire_collision() {
         // Tier A: bundle_len = 480 B -> K = 32, sym_bytes = 16 (4 words), wire frame = 28 B
@@ -527,8 +484,6 @@ mod codec_tests {
         let mut recovered = [[0u8; 512]; 2];
         let mut decoded_total = 0;
 
-        // Stream interleaved wire frames directly into TwoStageDecoder
-        // (node_a transmits 63 frames, node_b transmits 48 frames)
         for pork in 0..70u16 {
             let (len_a, _) =
                 encode_wire_frame(node_a, pork, 0, &msg_a, bundle_len, &mut wire_buf).unwrap();
@@ -579,20 +534,20 @@ mod codec_tests {
 
     #[test]
     fn test_end_to_end_tier_b_wire_bundle() {
-        // Tier B: bundle_len = 2000 B -> K = 90, sym_bytes = 24 (6 words), wire frame = 36 B
+        // Tier B: bundle_len = 2000 B -> K = 96, sym_bytes = 24 (6 words), wire frame = 36 B
         let bundle_len = 2000;
-        let mut msg = [0u8; 2160];
-        make_crc_payload(0x5A, bundle_len, &mut msg);
+        let mut msg = [0u8; 2304];
+        make_raw_payload(0x5A, bundle_len, &mut msg);
 
         let node_id = 0xCC00_1234_5678_9ABCu64;
         let mut rx = TwoStageDecoder::default();
         let mut wire_buf = [0u8; 64];
-        let mut scratch = [0u8; 2160];
-        let mut recovered = [0u8; 2160];
+        let mut scratch = [0u8; 2304];
+        let mut recovered = [0u8; 2304];
         let mut decoded = false;
 
         for pork in 0..175u16 {
-            if pork < 90 && pork % 7 == 0 {
+            if pork > 0 && pork < 90 && pork % 7 == 0 {
                 continue;
             }
 
@@ -602,7 +557,8 @@ mod codec_tests {
             let res = rx.push_wire_frame(
                 &wire_buf[..frame_len],
                 &mut scratch,
-                verify_crc_payload,
+                verify_bundle_crc32,
+
                 |_, data| {
                     recovered[..data.len()].copy_from_slice(data);
                     decoded = true;
@@ -656,111 +612,129 @@ mod tests {
     }
 
     #[test]
-    fn test_systematic_bijection_and_fountain_masks() {
+    fn test_anchored_hamiltonian_and_fountain_masks() {
         let node_a = 0xDEAD_BEEF_CAFE_BABEu64;
         let node_b = 0x1111_2222_3333_4444u64;
         let k = 12;
+        let full_data_blocks = 10; // crc_block = 9, anchor_bit = 11
         let mask_words = (k + 31) >> 5;
 
-        // First `k` pork values (`0..k`) must visit every block `0..k` exactly once
-        let mut seen = [false; 12];
-        for pork in 0..(k as u16) {
-            let m = derive_generator_mask(node_a, pork, k);
-            assert_eq!(m.weight(mask_words), 1);
-            let bit = m.first_set(mask_words).unwrap();
-            assert!(
-                !seen[bit],
-                "Duplicate systematic block {bit} at pork={pork}"
-            );
-            seen[bit] = true;
-        }
-        assert!(seen.iter().all(|&x| x));
+        // Phase 0 (`pork == 0`): anchored CRC hub seed `{crc_block, anchor_bit}`
+        let m0 = derive_generator_mask(node_a, 0, k, full_data_blocks);
+        assert_eq!(m0.weight(mask_words), 2);
+        assert!(m0.test(full_data_blocks - 1));
+        assert!(m0.test(k - 1));
 
-        // Coded phase (`pork >= k`) produces low-degree masks (2..=4) that differ across nodes
-        for pork in (k as u16)..((k + 20) as u16) {
-            let ma = derive_generator_mask(node_a, pork, k);
-            let mb = derive_generator_mask(node_b, pork, k);
+        // Phase 1 (`1 <= pork <= crc_block`): Hamiltonian chain over `0..crc_block` + `anchor_bit`
+        let mut visited = [false; 9];
+        for pork in 1..=(full_data_blocks as u16 - 1) {
+            let m = derive_generator_mask(node_a, pork, k, full_data_blocks);
+            assert_eq!(m.weight(mask_words), 3);
+            assert!(m.test(k - 1), "Anchor bit must be set on Phase 1 packet");
+            for b in 0..9 {
+                if m.test(b) {
+                    visited[b] = true;
+                }
+            }
+        }
+        assert!(
+            visited.iter().all(|&x| x),
+            "Hamiltonian chain must cover every pure data block"
+        );
+
+        // Phase 2 (`pork == full_data_blocks`): global parity check across `0..full_data_blocks` + anchor
+        let m_global = derive_generator_mask(node_a, full_data_blocks as u16, k, full_data_blocks);
+        assert_eq!(m_global.weight(mask_words), full_data_blocks + 1);
+        assert!(m_global.test(k - 1));
+
+        // Phase 3 (`pork > full_data_blocks`): sparse cross-chord masks differ across nodes
+        for pork in (full_data_blocks as u16 + 1)..(full_data_blocks as u16 + 20) {
+            let ma = derive_generator_mask(node_a, pork, k, full_data_blocks);
+            let mb = derive_generator_mask(node_b, pork, k, full_data_blocks);
             let wa = ma.weight(mask_words);
-            assert!((2..=8).contains(&wa));
+            assert!((4..=5).contains(&wa));
+            assert!(ma.test(k - 1));
+            assert!(ma.test(full_data_blocks - 1));
             assert_ne!(ma, mb);
         }
     }
+
     #[test]
     fn test_two_tier_sizing_grid() {
-        // Tier A: K = 32, power-of-2 symbol sizes over `encoded_len = bundle_len + 4`
+        // Tier A: K = 32, power-of-2 symbol sizes over `encoded_len = bundle_len + 4 <= 31 * 32`
         assert_eq!(
             derive_sizing(1),
             Some(SizingParams {
                 k: 32,
                 sym_words: 1,
                 sym_bytes: 4
-            }) // 1 + 4 = 5 B
+            }) // 1 + 4 = 5 B <= 124 B
         );
         assert_eq!(
-            derive_sizing(124),
+            derive_sizing(120),
             Some(SizingParams {
                 k: 32,
                 sym_words: 1,
                 sym_bytes: 4
-            }) // 124 + 4 = 128 B
+            }) // 120 + 4 = 124 B (block 31 is padding)
         );
         assert_eq!(
-            derive_sizing(125),
+            derive_sizing(121),
             Some(SizingParams {
                 k: 32,
                 sym_words: 2,
                 sym_bytes: 8
-            }) // 125 + 4 = 129 B
+            }) // 121 + 4 = 125 B
         );
         assert_eq!(
-            derive_sizing(508),
+            derive_sizing(492),
             Some(SizingParams {
                 k: 32,
                 sym_words: 4,
                 sym_bytes: 16
-            }) // 508 + 4 = 512 B
+            }) // 492 + 4 = 496 B = 31 * 16
         );
         assert_eq!(
-            derive_sizing(1020),
+            derive_sizing(988),
             Some(SizingParams {
                 k: 32,
                 sym_words: 8,
                 sym_bytes: 32
-            }) // 1020 + 4 = 1024 B
+            }) // 988 + 4 = 992 B = 31 * 32
         );
 
-        // Tier B: K = 90, 4-byte aligned symbol sizes over `encoded_len = bundle_len + 4`
+        // Tier B: K = 96, 4-byte aligned symbol sizes over `encoded_len = bundle_len + 4`
         assert_eq!(
-            derive_sizing(1021),
+            derive_sizing(989),
             Some(SizingParams {
-                k: 90,
+                k: 96,
                 sym_words: 3,
                 sym_bytes: 12
-            }) // (1021 + 4 = 1025 B) -> 90 * 12 = 1080 B
+            }) // (989 + 4 = 993 B) -> ceil(993 / 95) = 11 -> 12 B
         );
         assert_eq!(
-            derive_sizing(1436),
+            derive_sizing(1516),
             Some(SizingParams {
-                k: 90,
+                k: 96,
                 sym_words: 4,
                 sym_bytes: 16
-            }) // (1436 + 4 = 1440 B) -> 90 * 16 = 1440 B
+            }) // (1516 + 4 = 1520 B = 95 * 16)
         );
         assert_eq!(
-            derive_sizing(1437),
+            derive_sizing(1517),
             Some(SizingParams {
-                k: 90,
+                k: 96,
                 sym_words: 5,
                 sym_bytes: 20
-            }) // (1437 + 4 = 1441 B) -> 90 * 20 = 1800 B
+            }) // (1517 + 4 = 1521 B) -> 20 B
         );
         assert_eq!(
             derive_sizing(4096),
             Some(SizingParams {
-                k: 90,
-                sym_words: 12,
-                sym_bytes: 48
-            }) // (4096 + 4 = 4100 B) -> 90 * 48 = 4320 B
+                k: 96,
+                sym_words: 11,
+                sym_bytes: 44
+            }) // (4096 + 4 = 4100 B) -> ceil(4100 / 95) = 44 B (11 words)
         );
 
         assert_eq!(derive_sizing(0), None);

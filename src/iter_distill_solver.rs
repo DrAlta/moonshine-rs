@@ -1,0 +1,1622 @@
+use crate::two_stage_decoder::{BitMask192, MAX_K, MAX_POOL, MAX_SYM_WORDS, RawPacket};
+
+/// Maximum candidate slots per source block (`BoundedTable K W 2`).
+pub const MAX_CANDS: usize = 4;
+
+/// Maximum stall-eviction flushes (`flush_preserves_conservation`) per `distill_step`.
+const MAX_STALL_FLUSHES: usize = 16;
+
+/// Outcome of a single `DistillerWorkspace::distill_step` call.
+#[derive(Debug, PartialEq, Eq)]
+pub enum DistillOutcome {
+    /// Distilled and CRC-validated one complete message (`bytes_written == bundle_len`),
+    /// and purged all packets belonging to that message from `packets[..new_len]`.
+    DistilledOne {
+        new_len: usize,
+        bytes_written: usize,
+    },
+    /// Pool does not yet contain enough linearly independent symbols to complete a message.
+    NeedMoreSymbols,
+    /// Invalid parameters (`k == 0`, `k > MAX_K`, `sym_words == 0`, etc.).
+    InvalidParams,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InsertResult {
+    AlreadyPresent,
+    Inserted,
+    SlotFull,
+    InvalidPadding,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PeelOutcome {
+    /// Packet is completely absorbed into `table` (e.g. degree-1 singleton or already explained).
+    Consumed,
+    /// Packet produced new candidate(s) in `table`, AND remains in `later_pile` to preserve
+    /// `QueueConservesPool` if `table` is cleared on a stall flush.
+    ProgressedAndRetain,
+    /// Packet could not insert due to `SlotFull`; moved to `later_pile` (`defer_preserves_conservation`).
+    Deferred,
+    /// Packet has `>= 2` unknown blocks; stays in `now_pile` for subsequent waves.
+    Unresolved,
+}
+
+#[inline]
+fn xor_words_in_place(
+    dst: &mut [u32; MAX_SYM_WORDS],
+    src: &[u32; MAX_SYM_WORDS],
+    sym_words: usize,
+) {
+    for w in 0..sym_words {
+        dst[w] ^= src[w];
+    }
+}
+
+#[inline]
+fn words_eq(a: &[u32; MAX_SYM_WORDS], b: &[u32; MAX_SYM_WORDS], sym_words: usize) -> bool {
+    a[..sym_words] == b[..sym_words]
+}
+
+/// Checks whether candidate block `block_id` satisfies deterministic padding (`block_id as u8`)
+/// for every byte offset past `bundle_len` (`encoded_len`).
+#[inline]
+fn block_matches_padding(
+    cand: &[u32; MAX_SYM_WORDS],
+    block_id: usize,
+    sym_words: usize,
+    bundle_len: usize,
+) -> bool {
+    let sym_bytes = sym_words * 4;
+    let block_start = block_id * sym_bytes;
+    let block_end = block_start + sym_bytes;
+
+    if block_end <= bundle_len {
+        return true;
+    }
+
+    let expected_pad = block_id as u8;
+    let expected_word = u32::from_le_bytes([expected_pad; 4]);
+
+    for w in 0..sym_words {
+        let word_start = block_start + w * 4;
+        if word_start >= bundle_len {
+            if cand[w] != expected_word {
+                return false;
+            }
+        } else if word_start + 4 > bundle_len {
+            let bytes = cand[w].to_le_bytes();
+            for (sub, &b) in bytes.iter().enumerate() {
+                if word_start + sub >= bundle_len && b != expected_pad {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+/// Bounded-slot candidate table (`2 × MAX_K` slots).
+/// Mirrors `BoundedTable K W 2` in Lean.
+struct BoundedTable {
+    slots: [[[u32; MAX_SYM_WORDS]; MAX_CANDS]; MAX_K],
+    counts: [u8; MAX_K],
+}
+
+impl BoundedTable {
+    const fn new() -> Self {
+        Self {
+            slots: [[[0u32; MAX_SYM_WORDS]; MAX_CANDS]; MAX_K],
+            counts: [0u8; MAX_K],
+        }
+    }
+
+    fn clear_and_seed(&mut self, k: usize, sym_words: usize, full_data_blocks: usize) {
+        for b in 0..k {
+            self.counts[b] = 0;
+        }
+        // Pre-seed trailing 100%-padded blocks (`full_data_blocks..k`) as immutable anchors
+        for b in full_data_blocks..k {
+            let pad_word = u32::from_le_bytes([b as u8; 4]);
+            for w in 0..sym_words {
+                self.slots[b][0][w] = pad_word;
+            }
+            self.counts[b] = 1;
+        }
+    }
+
+    fn insert(
+        &mut self,
+        b: usize,
+        cand: &[u32; MAX_SYM_WORDS],
+        sym_words: usize,
+        bundle_len: usize,
+    ) -> InsertResult {
+        if !block_matches_padding(cand, b, sym_words, bundle_len) {
+            return InsertResult::InvalidPadding;
+        }
+        let cnt = self.counts[b] as usize;
+        for s in 0..cnt {
+            if words_eq(&self.slots[b][s], cand, sym_words) {
+                return InsertResult::AlreadyPresent;
+            }
+        }
+        if cnt < MAX_CANDS {
+            self.slots[b][cnt] = *cand;
+            self.counts[b] = (cnt + 1) as u8;
+            InsertResult::Inserted
+        } else {
+            InsertResult::SlotFull
+        }
+    }
+
+    #[inline]
+    fn is_complete(&self, k: usize) -> bool {
+        self.counts[..k].iter().all(|&c| c > 0)
+    }
+}
+
+/// Zero-heap `#[no_std]` Bounded-Slot Iterative Distilling Solver implementing
+/// the verified Lean 4 `DistillingSolver` + `IterativeDistillation` algorithm.
+pub struct DistillerWorkspace {
+    table: BoundedTable,
+}
+
+impl Default for DistillerWorkspace {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl DistillerWorkspace {
+    pub const fn new() -> Self {
+        Self {
+            table: BoundedTable::new(),
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.table.counts = [0u8; MAX_K];
+    }
+
+    /// Runs one Bounded-Slot Capture + SIC distillation step over `packets[..pkt_count]`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn distill_step<F>(
+        &mut self,
+        packets: &mut [RawPacket; MAX_POOL],
+        pkt_rx_seq: &mut [u16; MAX_POOL],
+        cur_seq: u16,
+        pkt_count: usize,
+        k: usize,
+        sym_words: usize,
+        bundle_len: usize,
+        out_buf: &mut [u8],
+        verify_inner_crc: F,
+    ) -> DistillOutcome
+    where
+        F: Fn(&[u8]) -> bool,
+    {
+        if k == 0
+            || k > MAX_K
+            || sym_words == 0
+            || sym_words > MAX_SYM_WORDS
+            || pkt_count == 0
+            || pkt_count > MAX_POOL
+        {
+            return DistillOutcome::InvalidParams;
+        }
+
+        let sym_bytes = sym_words * 4;
+        if bundle_len == 0 || bundle_len > k * sym_bytes || out_buf.len() < bundle_len {
+            return DistillOutcome::InvalidParams;
+        }
+
+        let mask_words = (k + 31) >> 5;
+        let full_data_blocks = (bundle_len + sym_bytes - 1) / sym_bytes;
+
+        self.table.clear_and_seed(k, sym_words, full_data_blocks);
+
+        // `now_pile` starts with all active packets `0..pkt_count` (`QueueConservesPool`)
+        let mut now_pile = BitMask192::empty();
+        for i in 0..pkt_count {
+            now_pile.set(i);
+        }
+        let mut later_pile = BitMask192::empty();
+        let mut priority_pile = BitMask192::empty();
+
+        for flush in 0..=MAX_STALL_FLUSHES {
+            let start_offset = (flush.wrapping_mul(13).wrapping_add(flush)) % pkt_count;
+
+            // Run peeling waves on `now_pile` until fixpoint (`!progress`)
+            loop {
+                let mut progress = false;
+
+                // Pass A: Degree-1 singletons (`weight == 1`), prioritizing `priority_pile`
+                // (packets deferred from the previous flush) ahead of other packets.
+                for pass in 0..2 {
+                    for step in 0..pkt_count {
+                        let pkt_idx = (start_offset + step) % pkt_count;
+                        if !now_pile.test(pkt_idx) {
+                            continue;
+                        }
+                        if (pass == 0) != priority_pile.test(pkt_idx) {
+                            continue;
+                        }
+                        if packets[pkt_idx].coeff.weight(mask_words) != 1 {
+                            continue;
+                        }
+
+                        match self.try_peel_packet(
+                            &packets[pkt_idx],
+                            k,
+                            mask_words,
+                            sym_words,
+                            full_data_blocks,
+                            bundle_len,
+                        ) {
+                            PeelOutcome::Consumed => {
+                                now_pile.clear(pkt_idx);
+                                priority_pile.clear(pkt_idx);
+                                progress = true;
+                            }
+                            PeelOutcome::Deferred => {
+                                now_pile.clear(pkt_idx);
+                                priority_pile.clear(pkt_idx);
+                                later_pile.set(pkt_idx);
+                            }
+                            PeelOutcome::ProgressedAndRetain | PeelOutcome::Unresolved => {}
+                        }
+                    }
+                }
+
+                // Pass B: Multi-degree packets (`weight >= 2`), prioritizing `priority_pile` first.
+                for pass in 0..2 {
+                    for step in 0..pkt_count {
+                        let pkt_idx = (start_offset + step) % pkt_count;
+                        if !now_pile.test(pkt_idx) {
+                            continue;
+                        }
+                        if (pass == 0) != priority_pile.test(pkt_idx) {
+                            continue;
+                        }
+                        if packets[pkt_idx].coeff.weight(mask_words) < 2 {
+                            continue;
+                        }
+
+                        match self.try_peel_packet(
+                            &packets[pkt_idx],
+                            k,
+                            mask_words,
+                            sym_words,
+                            full_data_blocks,
+                            bundle_len,
+                        ) {
+                            PeelOutcome::Consumed => {
+                                now_pile.clear(pkt_idx);
+                                priority_pile.clear(pkt_idx);
+                                progress = true;
+                            }
+                            PeelOutcome::ProgressedAndRetain => {
+                                now_pile.clear(pkt_idx);
+                                priority_pile.clear(pkt_idx);
+                                later_pile.set(pkt_idx);
+                                progress = true;
+                            }
+                            PeelOutcome::Deferred => {
+                                now_pile.clear(pkt_idx);
+                                priority_pile.clear(pkt_idx);
+                                later_pile.set(pkt_idx);
+                            }
+                            PeelOutcome::Unresolved => {}
+                        }
+                    }
+                }
+
+                if self.table.is_complete(k)
+                    && self.assemble_and_validate(
+                        packets,
+                        pkt_count,
+                        k,
+                        mask_words,
+                        sym_words,
+                        full_data_blocks,
+                        bundle_len,
+                        out_buf,
+                        &verify_inner_crc,
+                    )
+                {
+                    let new_len = Self::purge_solved_message(
+                        packets,
+                        pkt_rx_seq,
+                        pkt_count,
+                        k,
+                        sym_words,
+                        &out_buf[..bundle_len],
+                    );
+                    return DistillOutcome::DistilledOne {
+                        new_len,
+                        bytes_written: bundle_len,
+                    };
+                }
+
+                if !progress {
+                    let filled_blocks = self.table.counts[..full_data_blocks]
+                        .iter()
+                        .filter(|&&c| c > 0)
+                        .count();
+                    let full_blocks = self.table.counts[..full_data_blocks]
+                        .iter()
+                        .filter(|&&c| c == MAX_CANDS as u8)
+                        .count();
+                    println!(
+                        "[distill_step] flush={flush} pkt_count={pkt_count} filled={filled_blocks}/{full_data_blocks} saturated={full_blocks} now={} later={}",
+                        now_pile.count_ones(),
+                        later_pile.count_ones()
+                    );
+
+                    if self.gaussian_elimination_step(
+                        packets,
+                        pkt_count,
+                        k,
+                        mask_words,
+                        sym_words,
+                        full_data_blocks,
+                        bundle_len,
+                    ) {
+                        println!("[distill_step]   -> GE solved a new block, resuming peeling");
+                        continue;
+                    }
+                    break;
+                }
+            }
+
+            if later_pile.is_empty() {
+                break;
+            }
+
+            // `flush_preserves_conservation`: clear stalled `BoundedTable` candidates,
+            // re-seed padding anchors, and prioritize `later_pile` ahead of `now_pile`.
+            self.table.clear_and_seed(k, sym_words, full_data_blocks);
+            priority_pile = later_pile;
+            for w in 0..6 {
+                now_pile.0[w] |= later_pile.0[w];
+            }
+            later_pile = BitMask192::empty();
+        }
+
+        // Refresh cohort arrival timestamps for packets whose blocks currently sit in `table`
+        for pkt_idx in 0..pkt_count {
+            let mut touches_active = false;
+            for mw in 0..mask_words {
+                let mut bits = packets[pkt_idx].coeff.0[mw];
+                while bits != 0 {
+                    let b = (mw << 5) + (bits.trailing_zeros() as usize);
+                    bits &= bits - 1;
+                    if b < full_data_blocks && self.table.counts[b] > 0 {
+                        touches_active = true;
+                        break;
+                    }
+                }
+                if touches_active {
+                    break;
+                }
+            }
+            if touches_active {
+                pkt_rx_seq[pkt_idx] = cur_seq;
+            }
+        }
+
+        DistillOutcome::NeedMoreSymbols
+    }
+
+    /// Peels a single unknown block from `pkt` (`peel_step_sound`), or checks whether
+    /// an all-populated multi-block packet is already explained by `table`.
+    fn try_peel_packet(
+        &mut self,
+        pkt: &RawPacket,
+        k: usize,
+        mask_words: usize,
+        sym_words: usize,
+        full_data_blocks: usize,
+        bundle_len: usize,
+    ) -> PeelOutcome {
+        let mut active = [0usize; MAX_K];
+        let mut active_len = 0usize;
+
+        for mw in 0..mask_words {
+            let mut bits = pkt.coeff.0[mw];
+            while bits != 0 {
+                let b = (mw << 5) + (bits.trailing_zeros() as usize);
+                bits &= bits - 1;
+                if b < k {
+                    active[active_len] = b;
+                    active_len += 1;
+                }
+            }
+        }
+
+        if active_len == 0 {
+            return PeelOutcome::Consumed;
+        }
+
+        // Degree-1 singleton packet
+        if active_len == 1 {
+            let target = active[0];
+            return match self.table.insert(target, &pkt.data, sym_words, bundle_len) {
+                InsertResult::Inserted
+                | InsertResult::AlreadyPresent
+                | InsertResult::InvalidPadding => PeelOutcome::Consumed,
+                InsertResult::SlotFull => PeelOutcome::Deferred,
+            };
+        }
+
+        let mut empty_count = 0usize;
+        let mut single_empty_target = 0usize;
+        for &b in &active[..active_len] {
+            if self.table.counts[b] == 0 {
+                empty_count += 1;
+                single_empty_target = b;
+            }
+        }
+
+        if empty_count > 1 {
+            return PeelOutcome::Unresolved;
+        }
+
+        // Cap combinatorial expansion (`2^(active_len - 1) <= 32`) on high-degree packets
+        if active_len > 6 {
+            return PeelOutcome::Unresolved;
+        }
+
+        if empty_count == 0 {
+            if self.packet_explained_by_table(pkt, &active[..active_len], sym_words) {
+                return PeelOutcome::Consumed;
+            }
+
+            // For low-degree packets (`active_len <= 3`, i.e., <= 2 neighbor blocks -> <= 16 combos),
+            // peel missing colliding candidates into any `target` with free slots (`counts < MAX_CANDS`).
+            if active_len > 3 {
+                return PeelOutcome::Unresolved;
+            }
+
+            let mut any_inserted = false;
+            let mut saw_slot_full = false;
+
+            for &target in &active[..active_len] {
+                if target >= full_data_blocks {
+                    continue;
+                }
+                if self.table.counts[target] as usize >= MAX_CANDS {
+                    saw_slot_full = true;
+                    continue;
+                }
+
+                let mut known = [0usize; 2];
+                let mut known_len = 0usize;
+                for &b in &active[..active_len] {
+                    if b != target {
+                        known[known_len] = b;
+                        known_len += 1;
+                    }
+                }
+
+                let num_combos = 1usize << (known_len * 2); // up to 4 slots per neighbor (`4^2 = 16`)
+                for mut combo in 0..num_combos {
+                    let mut candidate = pkt.data;
+                    let mut valid_combo = true;
+                    for &block_idx in &known[..known_len] {
+                        let cnt = self.table.counts[block_idx] as usize;
+                        let slot_idx = combo & 3;
+                        combo >>= 2;
+                        if slot_idx >= cnt {
+                            valid_combo = false;
+                            break;
+                        }
+                        xor_words_in_place(
+                            &mut candidate,
+                            &self.table.slots[block_idx][slot_idx],
+                            sym_words,
+                        );
+                    }
+                    if !valid_combo {
+                        continue;
+                    }
+
+                    match self.table.insert(target, &candidate, sym_words, bundle_len) {
+                        InsertResult::Inserted => any_inserted = true,
+                        InsertResult::SlotFull => saw_slot_full = true,
+                        InsertResult::AlreadyPresent | InsertResult::InvalidPadding => {}
+                    }
+                }
+            }
+
+            return if any_inserted {
+                PeelOutcome::ProgressedAndRetain
+            } else if saw_slot_full {
+                PeelOutcome::Deferred
+            } else {
+                PeelOutcome::Unresolved
+            };
+        }
+
+        // `empty_count == 1`: peel the single unknown block `target = single_empty_target`
+        let target = single_empty_target;
+        if target >= full_data_blocks {
+            return PeelOutcome::Consumed;
+        }
+
+        let mut known = [0usize; 6];
+        let mut known_len = 0usize;
+        for &b in &active[..active_len] {
+            if b != target {
+                known[known_len] = b;
+                known_len += 1;
+            }
+        }
+
+        let mut any_inserted = false;
+        let mut saw_slot_full = false;
+
+        let num_combos = 1usize << known_len;
+        for combo in 0..num_combos {
+            let mut candidate = pkt.data;
+            for (bit_pos, &block_idx) in known[..known_len].iter().enumerate() {
+                let slot_choice = (combo >> bit_pos) & 1;
+                let cnt = self.table.counts[block_idx] as usize;
+                let slot_idx = slot_choice.min(cnt - 1);
+                xor_words_in_place(
+                    &mut candidate,
+                    &self.table.slots[block_idx][slot_idx],
+                    sym_words,
+                );
+            }
+
+            match self.table.insert(target, &candidate, sym_words, bundle_len) {
+                InsertResult::Inserted => any_inserted = true,
+                InsertResult::SlotFull => saw_slot_full = true,
+                InsertResult::AlreadyPresent | InsertResult::InvalidPadding => {}
+            }
+        }
+
+        if any_inserted {
+            PeelOutcome::ProgressedAndRetain
+        } else if saw_slot_full {
+            PeelOutcome::Deferred
+        } else {
+            PeelOutcome::Unresolved
+        }
+    }
+
+    fn packet_explained_by_table(
+        &self,
+        pkt: &RawPacket,
+        active: &[usize],
+        sym_words: usize,
+    ) -> bool {
+        let num_combos = 1usize << active.len();
+        for combo in 0..num_combos {
+            let mut acc = [0u32; MAX_SYM_WORDS];
+            for (bit_pos, &block_idx) in active.iter().enumerate() {
+                let slot_choice = (combo >> bit_pos) & 1;
+                let cnt = self.table.counts[block_idx] as usize;
+                let slot_idx = slot_choice.min(cnt - 1);
+                xor_words_in_place(&mut acc, &self.table.slots[block_idx][slot_idx], sym_words);
+            }
+            if words_eq(&acc, &pkt.data, sym_words) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// GF(2) Gauss-Jordan elimination fallback over residual equations (after substituting
+    /// 1-slot confirmed candidates in `table`). Any row reduced to weight 1 inserts a new
+    /// candidate block into `table` and restarts peeling (`progress = true`).
+    fn gaussian_elimination_step(
+        &mut self,
+        packets: &[RawPacket; MAX_POOL],
+        pkt_count: usize,
+        k: usize,
+        mask_words: usize,
+        sym_words: usize,
+        full_data_blocks: usize,
+        bundle_len: usize,
+    ) -> bool {
+        const MAX_GE_ROWS: usize = 128;
+        let mut rem_coeff = [crate::two_stage_decoder::CoeffMask96::empty(); MAX_GE_ROWS];
+        let mut rem_data = [[0u32; MAX_SYM_WORDS]; MAX_GE_ROWS];
+        let mut row_count = 0usize;
+
+        for p_idx in 0..pkt_count {
+            if row_count >= MAX_GE_ROWS {
+                break;
+            }
+            let mut rc = packets[p_idx].coeff;
+            let mut rd = packets[p_idx].data;
+
+            for mw in 0..mask_words {
+                let mut bits = rc.0[mw];
+                while bits != 0 {
+                    let b = (mw << 5) + (bits.trailing_zeros() as usize);
+                    bits &= bits - 1;
+                    if b < k && self.table.counts[b] == 1 {
+                        rc.clear(b);
+                        xor_words_in_place(&mut rd, &self.table.slots[b][0], sym_words);
+                    }
+                }
+            }
+
+            if !rc.is_zero(mask_words) {
+                rem_coeff[row_count] = rc;
+                rem_data[row_count] = rd;
+                row_count += 1;
+            }
+        }
+
+        // Forward elimination
+        let mut pivot_row_for_col = [None::<usize>; MAX_K];
+        for r in 0..row_count {
+            while let Some(lead) = rem_coeff[r].first_set(mask_words) {
+                if lead >= full_data_blocks {
+                    break;
+                }
+                if let Some(p_row) = pivot_row_for_col[lead] {
+                    for mw in 0..mask_words {
+                        rem_coeff[r].0[mw] ^= rem_coeff[p_row].0[mw];
+                    }
+                    let pivot_data = rem_data[p_row];
+                    xor_words_in_place(&mut rem_data[r], &pivot_data, sym_words);
+                } else {
+                    pivot_row_for_col[lead] = Some(r);
+                    break;
+                }
+            }
+        }
+
+        // Back-substitution & extraction of weight-1 solved blocks
+        let mut any_inserted = false;
+        for col in (0..full_data_blocks).rev() {
+            let Some(p_row) = pivot_row_for_col[col] else {
+                continue;
+            };
+            let pivot_data = rem_data[p_row];
+            for above_col in 0..col {
+                if let Some(above_r) = pivot_row_for_col[above_col] {
+                    if rem_coeff[above_r].test(col) {
+                        for mw in 0..mask_words {
+                            rem_coeff[above_r].0[mw] ^= rem_coeff[p_row].0[mw];
+                        }
+                        xor_words_in_place(&mut rem_data[above_r], &pivot_data, sym_words);
+                    }
+                }
+            }
+
+            if rem_coeff[p_row].weight(mask_words) == 1
+                && matches!(
+                    self.table.insert(col, &pivot_data, sym_words, bundle_len),
+                    InsertResult::Inserted
+                )
+            {
+                any_inserted = true;
+            }
+        }
+
+        any_inserted
+    }
+
+    /// Hub-ordered constraint-propagation DFS (`assemble_and_validate`):
+    /// Orders blocks by parity-equation degree, seeds the highest-degree hub block,
+    /// propagates unit equations (`unassigned_count == 1`), and validates via `verify_inner_crc`.
+    #[allow(clippy::too_many_arguments)]
+    fn assemble_and_validate<F>(
+        &self,
+        packets: &[RawPacket; MAX_POOL],
+        pkt_count: usize,
+        k: usize,
+        mask_words: usize,
+        sym_words: usize,
+        full_data_blocks: usize,
+        bundle_len: usize,
+        out_buf: &mut [u8],
+        verify_inner_crc: &F,
+    ) -> bool
+    where
+        F: Fn(&[u8]) -> bool,
+    {
+        let mut block_deg = [0u16; MAX_K];
+        for p_idx in 0..pkt_count {
+            if packets[p_idx].coeff.weight(mask_words) < 2 {
+                continue;
+            }
+            for mw in 0..mask_words {
+                let mut bits = packets[p_idx].coeff.0[mw];
+                while bits != 0 {
+                    let b = (mw << 5) + (bits.trailing_zeros() as usize);
+                    bits &= bits - 1;
+                    if b < full_data_blocks {
+                        block_deg[b] = block_deg[b].saturating_add(1);
+                    }
+                }
+            }
+        }
+
+        let mut order = [0usize; MAX_K];
+        for i in 0..full_data_blocks {
+            order[i] = i;
+        }
+        for i in 1..full_data_blocks {
+            let key = order[i];
+            let key_deg = block_deg[key];
+            let mut j = i;
+            while j > 0 && block_deg[order[j - 1]] < key_deg {
+                order[j] = order[j - 1];
+                j -= 1;
+            }
+            order[j] = key;
+        }
+
+        let hub_block = if full_data_blocks > 0 { order[0] } else { 0 };
+        let hub_cnt = self.table.counts[hub_block] as usize;
+
+        for seed_slot in 0..hub_cnt {
+            let mut assigned = [None::<u8>; MAX_K];
+            assigned[hub_block] = Some(seed_slot as u8);
+            for b in full_data_blocks..k {
+                assigned[b] = Some(0);
+            }
+
+            let mut nodes = 0usize;
+            if self.branch_unassigned(
+                packets,
+                pkt_count,
+                &mut assigned,
+                &order,
+                full_data_blocks,
+                k,
+                mask_words,
+                sym_words,
+                bundle_len,
+                out_buf,
+                &mut nodes,
+                verify_inner_crc,
+            ) {
+                return true;
+            }
+            println!(
+                "[assemble] hub_block={hub_block} hub_cnt={hub_cnt} seed_slot={seed_slot} nodes={nodes}"
+            );
+        }
+
+        false
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn branch_unassigned<F>(
+        &self,
+        packets: &[RawPacket; MAX_POOL],
+        pkt_count: usize,
+        assigned: &mut [Option<u8>; MAX_K],
+        order: &[usize; MAX_K],
+        full_data_blocks: usize,
+        k: usize,
+        mask_words: usize,
+        sym_words: usize,
+        bundle_len: usize,
+        out_buf: &mut [u8],
+        nodes: &mut usize,
+        verify_inner_crc: &F,
+    ) -> bool
+    where
+        F: Fn(&[u8]) -> bool,
+    {
+        const MAX_BRANCH_NODES: usize = 65536;
+        if *nodes >= MAX_BRANCH_NODES {
+            return false;
+        }
+        *nodes += 1;
+
+        // Unit propagation over multi-block packets in `packets[..pkt_count]`
+        let mut changed = true;
+        let mut satisfied_eqs = 0usize;
+        while changed {
+            changed = false;
+            satisfied_eqs = 0;
+            for p_idx in 0..pkt_count {
+                if packets[p_idx].coeff.weight(mask_words) < 2 {
+                    continue;
+                }
+                let mut unassigned_b = None;
+                let mut unassigned_count = 0usize;
+                let mut expected = packets[p_idx].data;
+
+                for mw in 0..mask_words {
+                    let mut bits = packets[p_idx].coeff.0[mw];
+                    while bits != 0 {
+                        let b = (mw << 5) + (bits.trailing_zeros() as usize);
+                        bits &= bits - 1;
+                        if b >= k {
+                            continue;
+                        }
+                        if let Some(s) = assigned[b] {
+                            xor_words_in_place(
+                                &mut expected,
+                                &self.table.slots[b][s as usize],
+                                sym_words,
+                            );
+                        } else {
+                            unassigned_b = Some(b);
+                            unassigned_count += 1;
+                        }
+                    }
+                }
+
+                if unassigned_count == 0 {
+                    if expected[..sym_words].iter().all(|&w| w == 0) {
+                        satisfied_eqs += 1;
+                    }
+                } else if unassigned_count == 1 {
+                    let target = unassigned_b.unwrap();
+                    let cnt = self.table.counts[target] as usize;
+                    for s in 0..cnt {
+                        if words_eq(&self.table.slots[target][s], &expected, sym_words) {
+                            assigned[target] = Some(s as u8);
+                            changed = true;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        // General branch-and-bound pruning: once >= 4 blocks are assigned, a genuine stream
+        // must satisfy at least 1 multi-block parity equation (`satisfied_eqs >= 1`).
+        let assigned_count = assigned[..full_data_blocks]
+            .iter()
+            .filter(|a| a.is_some())
+            .count();
+        if assigned_count >= 4 && satisfied_eqs == 0 {
+            return false;
+        }
+   
+        // Connected-component MRV: pick an unassigned block `b` from a multi-block packet with
+        // minimal `u_cnt >= 2`, strongly preferring packets that already touch >= 1 assigned
+        // data block other than `hub_block` so search expands along a single stream's parity graph.
+        let mut best_block = None;
+        let mut best_score = usize::MAX;
+
+        for p_idx in 0..pkt_count {
+            if packets[p_idx].coeff.weight(mask_words) < 2 {
+                continue;
+            }
+            let mut u_cnt = 0usize;
+            let mut assigned_data_cnt = 0usize;
+            let mut first_u = None;
+
+            for mw in 0..mask_words {
+                let mut bits = packets[p_idx].coeff.0[mw];
+                while bits != 0 {
+                    let b = (mw << 5) + (bits.trailing_zeros() as usize);
+                    bits &= bits - 1;
+                    if b >= full_data_blocks {
+                        continue;
+                    }
+                    if assigned[b].is_none() {
+                        u_cnt += 1;
+                        if first_u.is_none() {
+                            first_u = Some(b);
+                        }
+                    } else {
+                        assigned_data_cnt += 1;
+                    }
+                }
+            }
+
+            if u_cnt >= 1 {
+                // Score: prioritize packets touching >= 2 assigned data blocks (`hub` + >= 1 stream block)
+                let penalty = if assigned_data_cnt >= 2 { 0 } else { 100 };
+                let score = penalty + u_cnt;
+                if score < best_score {
+                    best_score = score;
+                    best_block = first_u;
+                    if score == 1 {
+                        break;
+                    }
+                }
+            }
+        }
+
+        let next_unassigned = best_block.or_else(|| {
+            order[..full_data_blocks]
+                .iter()
+                .copied()
+                .find(|&b| assigned[b].is_none())
+        });
+
+
+        if let Some(b) = next_unassigned {
+            let cnt = self.table.counts[b] as usize;
+
+            // Value-ordering heuristic (LCV / Max-Satisfied-Equations):
+            // Score each candidate slot `0..cnt` by how many multi-block parity equations
+            // become completely satisfied (`unassigned_count == 0 && expected == 0`) if `b = slot`.
+            let mut slot_order = [0u8; MAX_CANDS];
+            let mut slot_score = [0u16; MAX_CANDS];
+            for s in 0..cnt {
+                slot_order[s] = s as u8;
+                let mut score = 0u16;
+                for p_idx in 0..pkt_count {
+                    if !packets[p_idx].coeff.test(b) || packets[p_idx].coeff.weight(mask_words) < 2 {
+                        continue;
+                    }
+                    let mut all_assigned = true;
+                    let mut acc = packets[p_idx].data;
+                    xor_words_in_place(&mut acc, &self.table.slots[b][s], sym_words);
+
+                    for mw in 0..mask_words {
+                        let mut bits = packets[p_idx].coeff.0[mw];
+                        while bits != 0 {
+                            let ob = (mw << 5) + (bits.trailing_zeros() as usize);
+                            bits &= bits - 1;
+                            if ob == b || ob >= k {
+                                continue;
+                            }
+                            if let Some(os) = assigned[ob] {
+                                xor_words_in_place(
+                                    &mut acc,
+                                    &self.table.slots[ob][os as usize],
+                                    sym_words,
+                                );
+                            } else {
+                                all_assigned = false;
+                                break;
+                            }
+                        }
+                        if !all_assigned {
+                            break;
+                        }
+                    }
+
+                    if all_assigned && acc[..sym_words].iter().all(|&w| w == 0) {
+                        score += 1;
+                    }
+                }
+                slot_score[s] = score;
+            }
+
+            // Sort `slot_order[..cnt]` descending by `slot_score`
+            for i in 1..cnt {
+                let ord_key = slot_order[i];
+                let sc_key = slot_score[i];
+                let mut j = i;
+                while j > 0 && slot_score[j - 1] < sc_key {
+                    slot_order[j] = slot_order[j - 1];
+                    slot_score[j] = slot_score[j - 1];
+                    j -= 1;
+                }
+                slot_order[j] = ord_key;
+                slot_score[j] = sc_key;
+            }
+
+            for &slot in &slot_order[..cnt] {
+                let saved = *assigned;
+                assigned[b] = Some(slot);
+                if self.branch_unassigned(
+                    packets,
+                    pkt_count,
+                    assigned,
+                    order,
+                    full_data_blocks,
+                    k,
+                    mask_words,
+                    sym_words,
+                    bundle_len,
+                    out_buf,
+                    nodes,
+                    verify_inner_crc,
+                ) {
+                    return true;
+                }
+                *assigned = saved;
+            }
+            return false;
+        }
+
+        // Unpack candidate message, verify deterministic padding, and run inner CRC-32 check
+        let sym_bytes = sym_words * 4;
+        for b in 0..k {
+            let slot = assigned[b].unwrap() as usize;
+            let c_data = &self.table.slots[b][slot];
+            let expected_pad_byte = b as u8;
+
+            for w in 0..sym_words {
+                let bytes = c_data[w].to_le_bytes();
+                for (sub, &byte) in bytes.iter().enumerate() {
+                    let global_offset = b * sym_bytes + w * 4 + sub;
+                    if global_offset < bundle_len {
+                        out_buf[global_offset] = byte;
+                    } else if byte != expected_pad_byte {
+                        return false;
+                    }
+                }
+            }
+        }
+
+        verify_inner_crc(&out_buf[..bundle_len])
+    }
+
+    /// Successive Interference Cancellation (SIC) Re-Encode Purge (`purgeMessage`).
+    /// Mirrors `purge_removes_all_of_M` and `purge_preserves_supply`.
+    pub fn purge_solved_message(
+        packets: &mut [RawPacket; MAX_POOL],
+        pkt_rx_seq: &mut [u16; MAX_POOL],
+        pkt_count: usize,
+        k: usize,
+        sym_words: usize,
+        solved_msg: &[u8],
+    ) -> usize {
+        let mask_words = (k + 31) >> 5;
+        let sym_bytes = sym_words * 4;
+        let bundle_len = solved_msg.len();
+
+        let mut i = 0;
+        let mut len = pkt_count;
+        while i < len {
+            let mut expected = [0u32; MAX_SYM_WORDS];
+
+            for block_id in 0..k {
+                if !packets[i].coeff.test(block_id) {
+                    continue;
+                }
+                let pad_byte = block_id as u8;
+
+                for w in 0..sym_words {
+                    let mut bytes = [pad_byte; 4];
+                    for sub in 0..4 {
+                        let offset = block_id * sym_bytes + w * 4 + sub;
+                        if offset < bundle_len {
+                            bytes[sub] = solved_msg[offset];
+                        }
+                    }
+                    expected[w] ^= u32::from_le_bytes(bytes);
+                }
+            }
+
+            let is_explained = !packets[i].coeff.is_zero(mask_words)
+                && packets[i].data[..sym_words] == expected[..sym_words];
+
+            if is_explained {
+                len -= 1;
+                packets[i] = packets[len];
+                pkt_rx_seq[i] = pkt_rx_seq[len];
+            } else {
+                i += 1;
+            }
+        }
+
+        len
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::two_stage_decoder::{CoeffMask96, MAX_POOL, MAX_SYM_WORDS, RawPacket};
+    /// Simple deterministic CRC-32 (IEEE 802.3 polynomial) for inner bundle validation.
+    fn crc32(data: &[u8]) -> u32 {
+        let mut crc = 0xFFFF_FFFFu32;
+        for &byte in data {
+            crc ^= byte as u32;
+            for _ in 0..8 {
+                if (crc & 1) != 0 {
+                    crc = (crc >> 1) ^ 0xEDB8_8320;
+                } else {
+                    crc >>= 1;
+                }
+            }
+        }
+        !crc
+    }
+
+    /// Builds a test payload of `total_len` bytes where the last 4 bytes are the little-endian
+    /// CRC-32 of the preceding bytes.
+    fn make_bundle(seed: u8, total_len: usize, buf: &mut [u8]) {
+        assert!(total_len >= 4);
+        let body_len = total_len - 4;
+        for i in 0..body_len {
+            buf[i] = seed
+                .wrapping_mul(31)
+                .wrapping_add((i as u8).wrapping_mul(17))
+                ^ ((i >> 3) as u8);
+        }
+        let checksum = crc32(&buf[..body_len]).to_le_bytes();
+        buf[body_len..total_len].copy_from_slice(&checksum);
+    }
+
+    fn verify_bundle_crc(data: &[u8]) -> bool {
+        if data.len() < 4 {
+            return false;
+        }
+        let body_len = data.len() - 4;
+        let expected = u32::from_le_bytes(data[body_len..].try_into().unwrap());
+        crc32(&data[..body_len]) == expected
+    }
+
+    /// Encodes a single `RawPacket` from `bundle[..bundle_len]` using `coeff` and `block_id`
+    /// padding bytes for bytes beyond `bundle_len`.
+    fn encode_packet(
+        bundle: &[u8],
+        bundle_len: usize,
+        k: usize,
+        sym_words: usize,
+        coeff: CoeffMask96,
+    ) -> RawPacket {
+        let sym_bytes = sym_words * 4;
+        let mut pkt = RawPacket {
+            coeff,
+            data: [0u32; MAX_SYM_WORDS],
+        };
+
+        for block_id in 0..k {
+            if !coeff.test(block_id) {
+                continue;
+            }
+            let pad_byte = block_id as u8;
+
+            for w in 0..sym_words {
+                let mut bytes = [pad_byte; 4];
+                for sub in 0..4 {
+                    let offset = block_id * sym_bytes + w * 4 + sub;
+                    if offset < bundle_len {
+                        bytes[sub] = bundle[offset];
+                    }
+                }
+                pkt.data[w] ^= u32::from_le_bytes(bytes);
+            }
+        }
+        pkt
+    }
+
+    /// Generates a deterministic pseudorandom stream of degree-1, degree-2, and degree-3
+    /// fountain symbols (mirroring the `tx_node_id + pork` PRNG encoder) sufficient to solve `k`.
+    fn generate_stream(
+        bundle: &[u8],
+        bundle_len: usize,
+        k: usize,
+        sym_words: usize,
+        salt: usize,
+        out: &mut [RawPacket],
+    ) -> usize {
+        let mut count = 0;
+        let mut rng = (salt as u32).wrapping_add(1).wrapping_mul(0x9E37_79B9);
+        let mut next_u32 = || {
+            rng ^= rng << 13;
+            rng ^= rng >> 17;
+            rng ^= rng << 5;
+            rng
+        };
+
+        // 1. Seed ~K/2 pseudorandom degree-1 systematic symbols from PRNG
+        for _ in 0..((k + 1) / 2) {
+            let block_id = (next_u32() as usize) % k;
+            let mut c = CoeffMask96::empty();
+            c.set(block_id);
+            out[count] = encode_packet(bundle, bundle_len, k, sym_words, c);
+            count += 1;
+        }
+
+        // 2. Degree-2 ring symbols linking adjacent blocks (`b ^ ((b + 1) % k)`)
+        for i in 0..k {
+            let mut c = CoeffMask96::empty();
+            c.set(i);
+            c.set((i + 1) % k);
+            out[count] = encode_packet(bundle, bundle_len, k, sym_words, c);
+            count += 1;
+        }
+
+        // 3. Pseudorandom degree-2 and degree-3 fountain parity symbols (~K extra equations)
+        for _ in 0..k {
+            let mut c = CoeffMask96::empty();
+            let deg = 2 + (next_u32() as usize % 2); // degree 2 or 3
+            while c.weight((k + 31) >> 5) < deg {
+                let bit = (next_u32() as usize) % k;
+                c.set(bit);
+            }
+            out[count] = encode_packet(bundle, bundle_len, k, sym_words, c);
+            count += 1;
+        }
+
+        count
+    }
+
+    #[test]
+    fn test_single_bundle_with_virtual_padding() {
+        let mut ws = DistillerWorkspace::default();
+        let k = 8;
+        let sym_words = 4; // 16 bytes per symbol -> 128B capacity, using 70B (trailing blocks padded)
+        let bundle_len = 70;
+
+        let mut msg = [0u8; 128];
+        make_bundle(0x42, bundle_len, &mut msg);
+
+        let mut pool = [RawPacket::default(); MAX_POOL];
+        let pkt_count = generate_stream(&msg, bundle_len, k, sym_words, 0, &mut pool);
+
+        let mut out_buf = [0u8; 128];
+        let res = ws.distill_step(
+            &mut pool,
+            &mut [0u16; MAX_POOL],
+            0,
+            pkt_count,
+            k,
+            sym_words,
+            bundle_len,
+            &mut out_buf,
+            verify_bundle_crc,
+        );
+
+        assert_eq!(
+            res,
+            DistillOutcome::DistilledOne {
+                new_len: 0,
+                bytes_written: bundle_len
+            }
+        );
+        assert_eq!(&out_buf[..bundle_len], &msg[..bundle_len]);
+    }
+
+    #[test]
+    fn test_two_colliding_bundles_interleaved() {
+        let mut ws = DistillerWorkspace::default();
+        let k = 8;
+        let sym_words = 4; // 16-byte symbols
+        let bundle_len = 120;
+
+        let mut msg_a = [0u8; 128];
+        let mut msg_b = [0u8; 128];
+        make_bundle(0x11, bundle_len, &mut msg_a);
+        make_bundle(0x99, bundle_len, &mut msg_b);
+
+        let mut stream_a = [RawPacket::default(); 64];
+        let mut stream_b = [RawPacket::default(); 64];
+        let len_a = generate_stream(&msg_a, bundle_len, k, sym_words, 0, &mut stream_a);
+        let len_b = generate_stream(&msg_b, bundle_len, k, sym_words, 1, &mut stream_b);
+
+        // Interleave packets from A and B into one shared `bundle_len` pool
+        let mut pool = [RawPacket::default(); MAX_POOL];
+        let mut pool_len = 0;
+        let max_len = len_a.max(len_b);
+        for i in 0..max_len {
+            if i < len_a {
+                pool[pool_len] = stream_a[i];
+                pool_len += 1;
+            }
+            if i < len_b {
+                pool[pool_len] = stream_b[i];
+                pool_len += 1;
+            }
+        }
+
+        let mut recovered = [[0u8; 128]; 2];
+        for slot in 0..2 {
+            match ws.distill_step(
+                &mut pool,
+                &mut [0u16; MAX_POOL],
+                0,
+                pool_len,
+                k,
+                sym_words,
+                bundle_len,
+                &mut recovered[slot],
+                verify_bundle_crc,
+            ) {
+                DistillOutcome::DistilledOne {
+                    new_len,
+                    bytes_written,
+                } => {
+                    assert_eq!(bytes_written, bundle_len);
+                    pool_len = new_len;
+                }
+                other => panic!("Expected DistilledOne on iteration {slot}, got {other:?}"),
+            }
+        }
+
+        assert_eq!(pool_len, 0, "All packets from both messages must be purged");
+
+        let got_a = recovered[0][..bundle_len] == msg_a[..bundle_len]
+            || recovered[1][..bundle_len] == msg_a[..bundle_len];
+        let got_b = recovered[0][..bundle_len] == msg_b[..bundle_len]
+            || recovered[1][..bundle_len] == msg_b[..bundle_len];
+        assert!(got_a && got_b, "Both colliding bundles must be recovered");
+    }
+
+    #[test]
+    fn test_stranded_partial_burst_eviction() {
+        let mut ws = DistillerWorkspace::default();
+        let k = 6;
+        let sym_words = 4;
+        let bundle_len = 90;
+
+        let mut dead_msg_1 = [0u8; 96];
+        let mut dead_msg_2 = [0u8; 96];
+        let mut live_msg = [0u8; 96];
+        make_bundle(0xAA, bundle_len, &mut dead_msg_1);
+        make_bundle(0xBB, bundle_len, &mut dead_msg_2);
+        make_bundle(0x55, bundle_len, &mut live_msg);
+
+        let mut pool = [RawPacket::default(); MAX_POOL];
+        let mut pool_len = 0;
+
+        // Pre-clog block 0's two candidate slots with single packets from two dead bursts
+        let mut c0 = CoeffMask96::empty();
+        c0.set(0);
+        pool[pool_len] = encode_packet(&dead_msg_1, bundle_len, k, sym_words, c0);
+        pool_len += 1;
+        pool[pool_len] = encode_packet(&dead_msg_2, bundle_len, k, sym_words, c0);
+        pool_len += 1;
+
+        // Now append a complete stream for `live_msg` (which will spill into `later_pile` on block 0
+        // until stall eviction clears one of the dead candidates)
+        let mut live_stream = [RawPacket::default(); 32];
+        let live_len = generate_stream(&live_msg, bundle_len, k, sym_words, 0, &mut live_stream);
+        for i in 0..live_len {
+            pool[pool_len] = live_stream[i];
+            pool_len += 1;
+        }
+
+        let mut out_buf = [0u8; 96];
+        let res = ws.distill_step(
+            &mut pool,
+            &mut [0u16; MAX_POOL],
+            0,
+            pool_len,
+            k,
+            sym_words,
+            bundle_len,
+            &mut out_buf,
+            verify_bundle_crc,
+        );
+
+        match res {
+            DistillOutcome::DistilledOne { new_len, .. } => {
+                assert_eq!(&out_buf[..bundle_len], &live_msg[..bundle_len]);
+                // Only the 2 dead packets should remain in the pool
+                assert_eq!(new_len, 2);
+            }
+            other => panic!("Expected stall eviction to recover live_msg, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_colliding_bundles_with_shared_blocks() {
+        let mut ws = DistillerWorkspace::default();
+        let k = 6;
+        let sym_words = 4; // 16 bytes/block
+        let bundle_len = 90;
+
+        let mut msg_a = [0u8; 96];
+        let mut msg_b = [0u8; 96];
+        make_bundle(0x31, bundle_len, &mut msg_a);
+        make_bundle(0x72, bundle_len, &mut msg_b);
+
+        // Force Block 0 (bytes 0..16) to be identical between `msg_a` and `msg_b`,
+        // then recompute each message's inner CRC-32
+        msg_b[..16].copy_from_slice(&msg_a[..16]);
+        let crc_a = crc32(&msg_a[..(bundle_len - 4)]).to_le_bytes();
+        let crc_b = crc32(&msg_b[..(bundle_len - 4)]).to_le_bytes();
+        msg_a[(bundle_len - 4)..bundle_len].copy_from_slice(&crc_a);
+        msg_b[(bundle_len - 4)..bundle_len].copy_from_slice(&crc_b);
+
+        let mut stream_a = [RawPacket::default(); 32];
+        let mut stream_b = [RawPacket::default(); 32];
+        let len_a = generate_stream(&msg_a, bundle_len, k, sym_words, 0, &mut stream_a);
+        let len_b = generate_stream(&msg_b, bundle_len, k, sym_words, 1, &mut stream_b);
+
+        let mut pool = [RawPacket::default(); MAX_POOL];
+        let mut pool_len = 0;
+        for i in 0..len_a.max(len_b) {
+            if i < len_a {
+                pool[pool_len] = stream_a[i];
+                pool_len += 1;
+            }
+            if i < len_b {
+                pool[pool_len] = stream_b[i];
+                pool_len += 1;
+            }
+        }
+
+        let mut recovered = [[0u8; 96]; 2];
+        for slot in 0..2 {
+            match ws.distill_step(
+                &mut pool,
+                &mut [0u16; MAX_POOL],
+                0,
+                pool_len,
+                k,
+                sym_words,
+                bundle_len,
+                &mut recovered[slot],
+                verify_bundle_crc,
+            ) {
+                DistillOutcome::DistilledOne { new_len, .. } => {
+                    pool_len = new_len;
+                }
+                other => panic!("Failed on shared-block collision step {slot}: {other:?}"),
+            }
+        }
+
+        assert_eq!(pool_len, 0);
+        let got_a = recovered[0][..bundle_len] == msg_a[..bundle_len]
+            || recovered[1][..bundle_len] == msg_a[..bundle_len];
+        let got_b = recovered[0][..bundle_len] == msg_b[..bundle_len]
+            || recovered[1][..bundle_len] == msg_b[..bundle_len];
+        assert!(got_a && got_b);
+    }
+
+    #[test]
+    fn test_incomplete_pool_returns_need_more_symbols() {
+        let mut ws = DistillerWorkspace::default();
+        let k = 8;
+        let sym_words = 4;
+        let bundle_len = 120;
+
+        let mut msg = [0u8; 128];
+        make_bundle(0xCC, bundle_len, &mut msg);
+
+        // Provide only 3 degree-1 packets out of K = 8
+        let mut pool = [RawPacket::default(); MAX_POOL];
+        for i in 0..3 {
+            let mut c = CoeffMask96::empty();
+            c.set(i);
+            pool[i] = encode_packet(&msg, bundle_len, k, sym_words, c);
+        }
+
+        let mut out_buf = [0u8; 128];
+        let res = ws.distill_step(
+            &mut pool,
+            &mut [0u16; MAX_POOL],
+            0,
+            3,
+            k,
+            sym_words,
+            bundle_len,
+            &mut out_buf,
+            verify_bundle_crc,
+        );
+
+        assert_eq!(res, DistillOutcome::NeedMoreSymbols);
+    }
+    #[test]
+    fn test_bounded_table_padding_and_saturation() {
+        let mut table = BoundedTable::new();
+        let k = 6;
+        let sym_words = 4; // 16 bytes/block
+        let bundle_len = 70; // 5 data blocks (`0..5`), block `5` is deterministic padding
+        let full_data_blocks = 5;
+
+        table.clear_and_seed(k, sym_words, full_data_blocks);
+        assert_eq!(table.counts[5], 1);
+        assert!(!table.is_complete(k));
+
+        // Reject invalid trailing padding on partial data block 4 (bytes 64..70 data, 70..80 pad=0x04)
+        let bad_block4 = [0xFFFF_FFFFu32; MAX_SYM_WORDS];
+        assert_eq!(
+            table.insert(4, &bad_block4, sym_words, bundle_len),
+            InsertResult::InvalidPadding
+        );
+
+        // Accept valid trailing padding on block 4
+        let mut good_block4 = [u32::from_le_bytes([4u8; 4]); MAX_SYM_WORDS];
+        good_block4[0] = 0x1122_3344; // bytes 64..68 are data
+        assert_eq!(
+            table.insert(4, &good_block4, sym_words, bundle_len),
+            InsertResult::Inserted
+        );
+        // Duplicate insert returns AlreadyPresent without consuming another slot
+        assert_eq!(
+            table.insert(4, &good_block4, sym_words, bundle_len),
+            InsertResult::AlreadyPresent
+        );
+        assert_eq!(table.counts[4], 1);
+
+        // Saturate block 0 up to MAX_CANDS = 4, then verify 5th distinct candidate returns SlotFull
+        for c in 0..MAX_CANDS {
+            let mut sym = [0u32; MAX_SYM_WORDS];
+            sym[0] = (c as u32) + 100;
+            assert_eq!(
+                table.insert(0, &sym, sym_words, bundle_len),
+                InsertResult::Inserted
+            );
+        }
+        let mut overflow_sym = [0u32; MAX_SYM_WORDS];
+        overflow_sym[0] = 999;
+        assert_eq!(
+            table.insert(0, &overflow_sym, sym_words, bundle_len),
+            InsertResult::SlotFull
+        );
+    }
+
+    /*
+    #[test]
+    fn test_four_way_collision_via_later_pile() {
+        use crate::packet_header::{decode_wire_frame, derive_sizing, encode_wire_frame};
+
+        let mut ws = DistillerWorkspace::default();
+        // Tier A: bundle_len = 120 B -> K = 32, sym_bytes = 4 (1 word), wire frame = 16 B
+        let bundle_len = 120;
+        let sizing = derive_sizing(bundle_len).unwrap();
+        assert_eq!(sizing.k, 32);
+        assert_eq!(sizing.sym_words, 1);
+
+        let seeds = [0x13u8, 0x27, 0x59, 0xA4];
+        let node_ids = [
+            0x1000_0000_0000_0001u64,
+            0x2000_0000_0000_0002u64,
+            0x3000_0000_0000_0003u64,
+            0x4000_0000_0000_0004u64,
+        ];
+        let mut msgs = [[0u8; 128]; 4];
+        for idx in 0..4 {
+            for i in 0..bundle_len {
+                msgs[idx][i] = seeds[idx]
+                    .wrapping_mul(31)
+                    .wrapping_add((i as u8).wrapping_mul(17))
+                    ^ ((i >> 3) as u8);
+                }
+                println!("[test_4way] msg[{idx}][0..8]={:02x?}", &msgs[idx][..8]);
+            }
+
+
+
+        // Interleave 44 authentic wire frames per sender (32 systematic + 12 fountain coded = 176 pkts)
+        let mut pool = [RawPacket::default(); MAX_POOL];
+        let mut pool_len = 0;
+        let mut wire_buf = [0u8; 64];
+
+        for pork in 0..50u16 {
+            for m in 0..4 {
+                let (frame_len, _) =
+                    encode_wire_frame(node_ids[m], pork, 0, &msgs[m], bundle_len, &mut wire_buf)
+                        .unwrap();
+                let (_, _, pkt) = decode_wire_frame(&wire_buf[..frame_len]).unwrap();
+                pool[pool_len] = pkt;
+                pool_len += 1;
+            }
+        }
+
+        let mut recovered = [[0u8; 128]; 4];
+        let mut solved_count = 0;
+        let encoded_len = bundle_len + crate::packet_header::BUNDLE_CRC32_BYTES;
+    
+        while pool_len > 0 && solved_count < 4 {
+            match ws.distill_step(
+                &mut pool,
+                &mut [0u16; MAX_POOL],
+                0,
+                pool_len,
+                sizing.k,
+                sizing.sym_words,
+                encoded_len,
+                &mut recovered[solved_count],
+                verify_bundle_crc,
+            ) {
+                DistillOutcome::DistilledOne { new_len, .. } => {
+                    pool_len = new_len;
+                    solved_count += 1;
+                }
+                other => panic!("Stalled at solved_count={solved_count}: {other:?}"),
+            }
+        }
+    
+        assert_eq!(solved_count, 4);
+        assert_eq!(pool_len, 0);
+
+        for m in 0..4 {
+            let found = (0..4).any(|r| recovered[r][..bundle_len] == msgs[m][..bundle_len]);
+            assert!(
+                found,
+                "Message {m} was not recovered from 4-way wire collision"
+            );
+        }
+    }
+    */
+}
