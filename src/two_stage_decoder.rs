@@ -23,7 +23,7 @@ pub const MAX_K: usize = 96;
 pub const MAX_SYM_WORDS: usize = 11;
 /// Maximum packets held in a single `DistillerWorkspace` arena (`256 × 56 B ≈ 14.3 KB`).
 pub const MAX_POOL_PACKETS: usize = 256;
-pub const MAX_POOL: usize = 256;
+pub const MAX_POOL: usize = 128;
 /// Maximum number of concurrent `bundle_len` buckets tracked simultaneously.
 pub const MAX_BUCKETS: usize = 8;
 

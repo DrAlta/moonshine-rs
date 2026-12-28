@@ -3,7 +3,7 @@ use crate::two_stage_decoder::{
 };
 
 /// Maximum candidate slots per source block (`BoundedTable K W 4`).
-pub const MAX_CANDS: usize = 4;
+pub const MAX_CANDS: usize = 2;
 
 /// Number of `u32` words in `BitMask192` (`MAX_POOL / 32 = 8`).
 const POOL_MASK_WORDS: usize = MAX_POOL / 32;
@@ -1810,7 +1810,9 @@ mod tests {
         let mut pool_len = 0;
         let mut wire_buf = [0u8; 64];
 
-        for pork in 0..50u16 {
+        let max_pork = (MAX_POOL / 4) as u16;
+
+        for pork in 0..max_pork {
             for m in 0..4 {
                 let (frame_len, _) =
                     encode_wire_frame(node_ids[m], pork, 0, &msgs[m], bundle_len, &mut wire_buf)
