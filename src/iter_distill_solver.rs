@@ -475,19 +475,16 @@ impl DistillerWorkspace {
 
         self.soft_anchors.clear(k);
 
+        let has_anonymous = (0..pkt_count).any(|i| packets[i].tx_node_id == 0);
+
         // Fast-path: isolate packets by `tx_node_id` so colliding senders never generate
-        // cross-term candidates in `BoundedTable`. Partial cohorts (`cohort_pkts >= 2`)
-        // export corroborated block candidates into `soft_anchors` for anonymous packets.
+        // cross-term candidates in `BoundedTable`. Only run partial cohorts (`>= 2` pkts)
+        // when anonymous (`tx_node_id == 0`) packets are present to benefit from soft anchors.
         let mut seen_nodes = [0u64; 16];
         let mut seen_count = 0usize;
-        let mut has_anonymous = false;
         for i in 0..pkt_count {
             let nid = packets[i].tx_node_id;
-            if nid == 0 {
-                has_anonymous = true;
-                continue;
-            }
-            if seen_nodes[..seen_count].contains(&nid) {
+            if nid == 0 || seen_nodes[..seen_count].contains(&nid) {
                 continue;
             }
             if seen_count < seen_nodes.len() {
@@ -504,7 +501,8 @@ impl DistillerWorkspace {
                 }
             }
 
-            if cohort_pkts >= 2 {
+            let min_cohort_pkts = if has_anonymous { 2 } else { full_data_blocks };
+            if cohort_pkts >= min_cohort_pkts {
                 if let DistillOutcome::DistilledOne {
                     new_len,
                     bytes_written,
@@ -528,7 +526,7 @@ impl DistillerWorkspace {
                     };
                 }
 
-                if has_anonymous || seen_count > 1 {
+                if has_anonymous {
                     self.harvest_cohort_soft_anchors(full_data_blocks, sym_words);
                 }
             }
