@@ -281,16 +281,25 @@ pub fn derive_generator_mask(
     let anchor_bit = k - 1;
     let crc_block = full_data_blocks - 1;
 
-    // Phase 0 (`p == 0`): Anchored CRC-32 hub seed (`{crc_block, anchor_bit}`)
+    // Phase 0 (`p == 0`): Global parity check across all `0..full_data_blocks` + anchor
     if p == 0 {
+        for b in 0..full_data_blocks {
+            mask.set(b);
+        }
+        mask.set(anchor_bit);
+        return mask;
+    }
+
+    // Phase 1a (`p == 1`): Anchored CRC-32 hub seed (`{crc_block, anchor_bit}`)
+    if p == 1 {
         mask.set(crc_block);
         mask.set(anchor_bit);
         return mask;
     }
 
-    // Phase 1 (`1 <= p <= crc_block`): Node-unique Hamiltonian chain over all `crc_block`
-    // pure data blocks (`0..crc_block`), rooted at `crc_block` and anchored by `anchor_bit`.
-    if p <= crc_block && crc_block > 0 {
+    // Phase 1b (`2 <= p <= full_data_blocks`): Primary degree-2 Hamiltonian chain over `0..crc_block`
+    if p <= full_data_blocks && crc_block > 0 {
+        let step = p - 1; // `1..=crc_block`
         let mut perm_seed = tx_node_id ^ 0xA5A5_5A5A_1234_5678;
         let mut node_stride = ((splitmix64(&mut perm_seed) as usize) % crc_block).max(1);
         while gcd(node_stride, crc_block) != 1 {
@@ -298,11 +307,17 @@ pub fn derive_generator_mask(
         }
         let node_offset = (splitmix64(&mut perm_seed) as usize) % crc_block;
 
-        let curr_block = (p - 1).wrapping_mul(node_stride).wrapping_add(node_offset) % crc_block;
-        let prev_block = if p == 1 {
+        let curr_block = (step - 1)
+            .wrapping_mul(node_stride)
+            .wrapping_add(node_offset)
+            % crc_block;
+        let prev_block = if step == 1 {
             crc_block
         } else {
-            (p - 2).wrapping_mul(node_stride).wrapping_add(node_offset) % crc_block
+            (step - 2)
+                .wrapping_mul(node_stride)
+                .wrapping_add(node_offset)
+                % crc_block
         };
 
         mask.set(prev_block);
@@ -311,16 +326,38 @@ pub fn derive_generator_mask(
         return mask;
     }
 
-    // Phase 2 (`p == full_data_blocks`): Global parity check across all `0..full_data_blocks` + anchor
-    if p == full_data_blocks {
-        for b in 0..full_data_blocks {
-            mask.set(b);
+    // Phase 2 (`full_data_blocks < p <= 2 * full_data_blocks`): Secondary degree-3 sliding-window
+    // Hamiltonian chain over `0..crc_block` with an independent coprime stride (`stride_2`).
+    let deg3_end = full_data_blocks.saturating_mul(2);
+    if p <= deg3_end && crc_block >= 2 {
+        let step = p - full_data_blocks - 1; // `0..=crc_block`
+        let mut perm_seed = tx_node_id ^ 0x5A5A_A5A5_8765_4321;
+        let mut stride_2 = ((splitmix64(&mut perm_seed) as usize) % crc_block).max(1);
+        while gcd(stride_2, crc_block) != 1 {
+            stride_2 = (stride_2 % crc_block) + 1;
         }
+        let offset_2 = (splitmix64(&mut perm_seed) as usize) % crc_block;
+
+        let perm_at = |idx: usize| -> usize {
+            if idx == 0 {
+                crc_block
+            } else {
+                (idx - 1).wrapping_mul(stride_2).wrapping_add(offset_2) % crc_block
+            }
+        };
+
+        let b0 = perm_at(step % full_data_blocks);
+        let b1 = perm_at((step + 1) % full_data_blocks);
+        let b2 = perm_at((step + 2) % full_data_blocks);
+
+        mask.set(b0);
+        mask.set(b1);
+        mask.set(b2);
         mask.set(anchor_bit);
         return mask;
     }
 
-    // Phase 3 (`p > full_data_blocks`): Sparse cross-chord fountain equations anchored to
+    // Phase 3 (`p > 2 * full_data_blocks`): Sparse cross-chord fountain equations anchored to
     // `anchor_bit` + `crc_block` over active data blocks `0..full_data_blocks`.
     let mut rng_state = tx_node_id ^ ((p as u64).wrapping_mul(0xD6E8_FEB8_6659_FD93));
     mask.set(anchor_bit);
@@ -617,18 +654,23 @@ mod tests {
         let full_data_blocks = 10; // crc_block = 9, anchor_bit = 11
         let mask_words = (k + 31) >> 5;
 
-        // Phase 0 (`pork == 0`): anchored CRC hub seed `{crc_block, anchor_bit}`
-        let m0 = derive_generator_mask(node_a, 0, k, full_data_blocks);
-        assert_eq!(m0.weight(mask_words), 2);
-        assert!(m0.test(full_data_blocks - 1));
-        assert!(m0.test(k - 1));
+        // Phase 0 (`pork == 0`): global parity check across `0..full_data_blocks` + anchor
+        let m_global = derive_generator_mask(node_a, 0, k, full_data_blocks);
+        assert_eq!(m_global.weight(mask_words), full_data_blocks + 1);
+        assert!(m_global.test(k - 1));
 
-        // Phase 1 (`1 <= pork <= crc_block`): Hamiltonian chain over `0..crc_block` + `anchor_bit`
+        // Phase 1a (`pork == 1`): anchored CRC hub seed `{crc_block, anchor_bit}`
+        let m1 = derive_generator_mask(node_a, 1, k, full_data_blocks);
+        assert_eq!(m1.weight(mask_words), 2);
+        assert!(m1.test(full_data_blocks - 1));
+        assert!(m1.test(k - 1));
+
+        // Phase 1b (`2 <= pork <= full_data_blocks`): degree-2 Hamiltonian chain over `0..crc_block`
         let mut visited = [false; 9];
-        for pork in 1..=(full_data_blocks as u16 - 1) {
+        for pork in 2..=(full_data_blocks as u16) {
             let m = derive_generator_mask(node_a, pork, k, full_data_blocks);
             assert_eq!(m.weight(mask_words), 3);
-            assert!(m.test(k - 1), "Anchor bit must be set on Phase 1 packet");
+            assert!(m.test(k - 1), "Anchor bit must be set on Phase 1b packet");
             for b in 0..9 {
                 if m.test(b) {
                     visited[b] = true;
@@ -637,16 +679,18 @@ mod tests {
         }
         assert!(
             visited.iter().all(|&x| x),
-            "Hamiltonian chain must cover every pure data block"
+            "Degree-2 Hamiltonian chain must cover every pure data block"
         );
 
-        // Phase 2 (`pork == full_data_blocks`): global parity check across `0..full_data_blocks` + anchor
-        let m_global = derive_generator_mask(node_a, full_data_blocks as u16, k, full_data_blocks);
-        assert_eq!(m_global.weight(mask_words), full_data_blocks + 1);
-        assert!(m_global.test(k - 1));
+        // Phase 2 (`full_data_blocks < pork <= 2 * full_data_blocks`): degree-3 sliding-window chain
+        for pork in (full_data_blocks as u16 + 1)..=(full_data_blocks as u16 * 2) {
+            let m = derive_generator_mask(node_a, pork, k, full_data_blocks);
+            assert_eq!(m.weight(mask_words), 4);
+            assert!(m.test(k - 1), "Anchor bit must be set on Phase 2 packet");
+        }
 
-        // Phase 3 (`pork > full_data_blocks`): sparse cross-chord masks differ across nodes
-        for pork in (full_data_blocks as u16 + 1)..(full_data_blocks as u16 + 20) {
+        // Phase 3 (`pork > 2 * full_data_blocks`): sparse cross-chord masks differ across nodes
+        for pork in (full_data_blocks as u16 * 2 + 1)..(full_data_blocks as u16 * 2 + 20) {
             let ma = derive_generator_mask(node_a, pork, k, full_data_blocks);
             let mb = derive_generator_mask(node_b, pork, k, full_data_blocks);
             let wa = ma.weight(mask_words);

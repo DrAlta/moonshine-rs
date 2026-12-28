@@ -1799,11 +1799,9 @@ mod tests {
                     .wrapping_mul(31)
                     .wrapping_add((i as u8).wrapping_mul(17))
                     ^ ((i >> 3) as u8);
-                }
-                println!("[test_4way] msg[{idx}][0..8]={:02x?}", &msgs[idx][..8]);
             }
-
-
+            println!("[test_4way] msg[{idx}][0..8]={:02x?}", &msgs[idx][..8]);
+        }
 
         // Interleave 44 authentic wire frames per sender (32 systematic + 12 fountain coded = 176 pkts)
         let mut pool = [RawPacket::default(); MAX_POOL];
@@ -1858,5 +1856,4 @@ mod tests {
             );
         }
     }
-    
 }

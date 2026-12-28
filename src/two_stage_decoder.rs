@@ -301,10 +301,14 @@ impl LengthBucket {
 ///    linear dependency cycles (`coeff_1 ^ coeff_2 ^ ... == 0`) before solving.
 /// 2. **Stage 2 (`DistillerWorkspace`):** Separates colliding bundles of identical `bundle_len`
 ///    via Capture + Successive Interference Cancellation (SIC).
+const RECENT_DECODED_CAP: usize = 8;
+
 pub struct TwoStageDecoder {
     pub buckets: [LengthBucket; MAX_BUCKETS],
     pub solver: DistillerWorkspace,
     pub rx_tick: u32,
+    recent_decoded: [(u16, u32); RECENT_DECODED_CAP],
+    recent_cursor: usize,
 }
 
 impl Default for TwoStageDecoder {
@@ -313,6 +317,8 @@ impl Default for TwoStageDecoder {
             buckets: core::array::from_fn(|_| LengthBucket::default()),
             solver: DistillerWorkspace::default(),
             rx_tick: 0,
+            recent_decoded: [(0, 0); RECENT_DECODED_CAP],
+            recent_cursor: 0,
         }
     }
 }
@@ -658,8 +664,15 @@ impl TwoStageDecoder {
                         }
                     }
 
-                    decoded_count += 1;
-                    on_bundle_decoded(&hdr, &scratch_out[..payload_len]);
+                    let msg_crc =
+                        crate::packet_header::compute_bundle_crc32(&scratch_out[..payload_len]);
+                    let sig = (hdr.bundle_len, msg_crc);
+                    if !self.recent_decoded.contains(&sig) {
+                        self.recent_decoded[self.recent_cursor] = sig;
+                        self.recent_cursor = (self.recent_cursor + 1) % RECENT_DECODED_CAP;
+                        decoded_count += 1;
+                        on_bundle_decoded(&hdr, &scratch_out[..payload_len]);
+                    }
                 }
                 DistillOutcome::NeedMoreSymbols | DistillOutcome::InvalidParams => {
                     break;
