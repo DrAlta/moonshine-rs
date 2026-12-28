@@ -303,6 +303,10 @@ impl LengthBucket {
 ///    via Capture + Successive Interference Cancellation (SIC).
 const RECENT_DECODED_CAP: usize = 8;
 
+/// Maximum valid frame arrivals (`rx_tick - last_rx_tick`) before a bucket holding only
+/// `<= 2` stray packets is treated as false-positive CRC-7 RF noise and reclaimed.
+pub const STALE_BUCKET_TICKS: u32 = 256;
+
 pub struct TwoStageDecoder {
     pub buckets: [LengthBucket; MAX_BUCKETS],
     pub solver: DistillerWorkspace,
@@ -324,7 +328,25 @@ impl Default for TwoStageDecoder {
 }
 
 impl TwoStageDecoder {
-    /// Finds an existing bucket for `bundle_len` or allocates an empty / LRU bucket.
+    /// Proactively reclaims any active bucket holding only `<= 2` stray noise packets whose
+    /// idle age (`rx_tick.wrapping_sub(b.last_rx_tick)`) exceeds `STALE_BUCKET_TICKS`.
+    pub fn sweep_stale_buckets(&mut self) -> usize {
+        let now = self.rx_tick;
+        let mut reclaimed = 0usize;
+        for b in &mut self.buckets {
+            if b.active
+                && b.pkt_count <= 2
+                && now.wrapping_sub(b.last_rx_tick) > STALE_BUCKET_TICKS
+            {
+                b.reset();
+                reclaimed += 1;
+            }
+        }
+        reclaimed
+    }
+
+    /// Finds an existing bucket for `bundle_len`, allocates a free/stale noise bucket,
+    /// or falls back to evicting the overall LRU bucket.
     fn get_or_alloc_bucket(&mut self, bundle_len: u16, sizing: SizingParams) -> usize {
         if let Some(idx) = self
             .buckets
@@ -343,12 +365,34 @@ impl TwoStageDecoder {
             return idx;
         }
 
-        // Evict the oldest (lowest `last_rx_tick`) bucket
-        let mut oldest_idx = 0;
-        let mut oldest_tick = u32::MAX;
+        // Priority eviction: reclaim the oldest bucket holding only `<= 2` stale noise packets
+        // before evicting an active multi-packet stream (`pkt_count >= 3`).
+        let now = self.rx_tick;
+        let mut stale_noise_idx = None;
+        let mut max_stale_age = STALE_BUCKET_TICKS;
         for (i, b) in self.buckets.iter().enumerate() {
-            if b.last_rx_tick < oldest_tick {
-                oldest_tick = b.last_rx_tick;
+            let age = now.wrapping_sub(b.last_rx_tick);
+            if b.pkt_count <= 2 && age > max_stale_age {
+                max_stale_age = age;
+                stale_noise_idx = Some(i);
+            }
+        }
+        if let Some(idx) = stale_noise_idx {
+            let b = &mut self.buckets[idx];
+            b.reset();
+            b.active = true;
+            b.bundle_len = bundle_len;
+            b.sizing = sizing;
+            return idx;
+        }
+
+        // Fallback: evict the overall oldest (largest `now.wrapping_sub(last_rx_tick)`) bucket
+        let mut oldest_idx = 0;
+        let mut max_age = 0u32;
+        for (i, b) in self.buckets.iter().enumerate() {
+            let age = now.wrapping_sub(b.last_rx_tick);
+            if age >= max_age {
+                max_age = age;
                 oldest_idx = i;
             }
         }
@@ -608,6 +652,7 @@ impl TwoStageDecoder {
 
         self.rx_tick = self.rx_tick.wrapping_add(1);
         let tick = self.rx_tick;
+        self.sweep_stale_buckets();
 
         let b_idx = self.get_or_alloc_bucket(hdr.bundle_len, sizing);
         let bucket = &mut self.buckets[b_idx];
