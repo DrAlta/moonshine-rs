@@ -21,8 +21,6 @@ use crate::iter_distill_solver::{DistillOutcome, DistillerWorkspace};
 use crate::packet_header::{HeaderError, PacketHeader, SizingParams, decode_wire_frame};
 pub const MAX_K: usize = 96;
 pub const MAX_SYM_WORDS: usize = 11;
-/// Maximum packets held in a single `DistillerWorkspace` arena (`256 × 56 B ≈ 14.3 KB`).
-pub const MAX_POOL_PACKETS: usize = 256;
 pub const MAX_POOL: usize = 128;
 /// Maximum number of concurrent `bundle_len` buckets tracked simultaneously.
 pub const MAX_BUCKETS: usize = 8;
@@ -44,12 +42,11 @@ impl Default for RawPacket {
         }
     }
 }
-
-/// 192-bit bitmask (`[u32; 6]`) tracking packet indices in `later_pile` or active queues.
+const POOL_WORDS: usize = MAX_POOL.div_ceil(32);
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct BitMask192(pub [u32; MAX_POOL / 32]);
+pub struct PoolMask(pub [u32; POOL_WORDS]);
 
-impl BitMask192 {
+impl PoolMask {
     #[inline]
     pub const fn empty() -> Self {
         Self([0; MAX_POOL / 32])
@@ -215,7 +212,7 @@ pub struct LengthBucket {
     pub bucket_rx_seq: u16,
     pub pkt_count: usize,
     pub union_mask: CoeffMask96,
-    pub verified_clean: BitMask192,
+    pub verified_clean: PoolMask,
     pub last_rx_tick: u32,
 }
 
@@ -234,7 +231,7 @@ impl Default for LengthBucket {
             pkt_rx_seq: [0; MAX_POOL],
             bucket_rx_seq: 0,
             pkt_count: 0,
-            verified_clean: BitMask192::empty(),
+            verified_clean: PoolMask::empty(),
             last_rx_tick: 0,
         }
     }
@@ -248,7 +245,7 @@ impl LengthBucket {
         self.pkt_rx_seq = [0; MAX_POOL];
         self.bucket_rx_seq = 0;
         self.pkt_count = 0;
-        self.verified_clean = BitMask192::empty();
+        self.verified_clean = PoolMask::empty();
         self.last_rx_tick = 0;
     }
 
@@ -269,7 +266,7 @@ impl LengthBucket {
         }
 
         if evicted > 0 {
-            self.verified_clean = BitMask192::empty();
+            self.verified_clean = PoolMask::empty();
             let mask_words = (self.sizing.k + 31) >> 5;
             self.union_mask = CoeffMask96::empty();
             for idx in 0..self.pkt_count {
@@ -408,8 +405,8 @@ impl TwoStageDecoder {
     ///
     /// 1. Fast short-cycle pass (`2`-packet duplicates & `3`-packet triangles involving `last`).
     /// 2. Full `N`-cycle GF(2) nullspace pass (`2..=K+1` packet cycles): reduces `bucket.packets`
-    ///    into an echelon basis while tracking packet membership in `BitMask192`. Whenever a row's
-    ///    coefficient mask reduces to `0`, its `BitMask192` member set is an exact GF(2) `N`-cycle.
+    ///    into an echelon basis while tracking packet membership in `PoolMask`. Whenever a row's
+    ///    coefficient mask reduces to `0`, its `PoolMask` member set is an exact GF(2) `N`-cycle.
     ///
     /// Zero-syndrome cycles mark members `verified_clean` and refresh cohort timestamps; non-zero
     /// syndromes corroborated across `>= 2` cycles repair RF payload bit-flips in-place.
@@ -430,7 +427,7 @@ impl TwoStageDecoder {
         let mut candidate_syndrome = [[0u32; MAX_SYM_WORDS]; MAX_POOL];
         let mut syndrome_consistent = [true; MAX_POOL];
 
-        let mut record_cycle = |members: &BitMask192, syn: &[u32; MAX_SYM_WORDS], is_zero: bool| {
+        let mut record_cycle = |members: &PoolMask, syn: &[u32; MAX_SYM_WORDS], is_zero: bool| {
             if is_zero {
                 for mw in 0..(MAX_POOL / 32) {
                     let mut bits = members.0[mw];
@@ -484,7 +481,7 @@ impl TwoStageDecoder {
                         is_zero = false;
                     }
                 }
-                let mut m = BitMask192::empty();
+                let mut m = PoolMask::empty();
                 m.set(i);
                 m.set(last);
                 record_cycle(&m, &syn, is_zero);
@@ -508,7 +505,7 @@ impl TwoStageDecoder {
                         is_zero = false;
                     }
                 }
-                let mut m = BitMask192::empty();
+                let mut m = PoolMask::empty();
                 m.set(i);
                 m.set(j);
                 m.set(last);
@@ -519,13 +516,13 @@ impl TwoStageDecoder {
         // Pass 2: General `N`-cycle GF(2) nullspace search (`4..=K+1` packet cycles)
         let mut basis_coeff = [CoeffMask96::empty(); MAX_K];
         let mut basis_data = [[0u32; MAX_SYM_WORDS]; MAX_K];
-        let mut basis_members = [BitMask192::empty(); MAX_K];
+        let mut basis_members = [PoolMask::empty(); MAX_K];
         let mut has_pivot = [false; MAX_K];
 
         for p_idx in 0..n {
             let mut rc = bucket.packets[p_idx].coeff;
             let mut rd = bucket.packets[p_idx].data;
-            let mut members = BitMask192::empty();
+            let mut members = PoolMask::empty();
             members.set(p_idx);
 
             while let Some(lead) = rc.first_set(mask_words) {
@@ -700,7 +697,7 @@ impl TwoStageDecoder {
             ) {
                 DistillOutcome::DistilledOne { new_len, .. } => {
                     bucket.pkt_count = new_len;
-                    bucket.verified_clean = BitMask192::empty();
+                    bucket.verified_clean = PoolMask::empty();
 
                     bucket.union_mask = CoeffMask96::empty();
                     for i in 0..new_len {

@@ -1,11 +1,11 @@
 use crate::two_stage_decoder::{
-    BitMask192, CoeffMask96, MAX_K, MAX_POOL, MAX_SYM_WORDS, RawPacket,
+    PoolMask, CoeffMask96, MAX_K, MAX_POOL, MAX_SYM_WORDS, RawPacket,
 };
 
 /// Maximum candidate slots per source block (`BoundedTable K W 4`).
 pub const MAX_CANDS: usize = 2;
 
-/// Number of `u32` words in `BitMask192` (`MAX_POOL / 32 = 8`).
+/// Number of `u32` words in `PoolMask` (`MAX_POOL / 32 = 8`).
 const POOL_MASK_WORDS: usize = MAX_POOL / 32;
 
 /// Maximum stall-eviction flushes (`flush_preserves_conservation`) per `distill_step`.
@@ -242,7 +242,7 @@ struct IncrementalGeBasis {
     cohort_id: u64,
     bundle_len: usize,
     rank: usize,
-    inserted_mask: BitMask192,
+    inserted_mask: PoolMask,
     basis_coeff: [CoeffMask96; MAX_K],
     basis_data: [[u32; MAX_SYM_WORDS]; MAX_K],
     has_pivot: [bool; MAX_K],
@@ -254,7 +254,7 @@ impl IncrementalGeBasis {
             cohort_id: 0,
             bundle_len: 0,
             rank: 0,
-            inserted_mask: BitMask192::empty(),
+            inserted_mask: PoolMask::empty(),
             basis_coeff: [CoeffMask96::empty(); MAX_K],
             basis_data: [[0u32; MAX_SYM_WORDS]; MAX_K],
             has_pivot: [false; MAX_K],
@@ -265,7 +265,7 @@ impl IncrementalGeBasis {
         self.cohort_id = cohort_id;
         self.bundle_len = bundle_len;
         self.rank = 0;
-        self.inserted_mask = BitMask192::empty();
+        self.inserted_mask = PoolMask::empty();
         self.has_pivot = [false; MAX_K];
     }
 
@@ -495,7 +495,7 @@ impl DistillerWorkspace {
                 seen_count += 1;
             }
 
-            let mut cohort_mask = BitMask192::empty();
+            let mut cohort_mask = PoolMask::empty();
             let mut cohort_pkts = 0usize;
             for j in i..pkt_count {
                 if packets[j].tx_node_id == nid {
@@ -537,7 +537,7 @@ impl DistillerWorkspace {
         // Fallback: full mixed-pool Capture + SIC across all packets `0..pkt_count`,
         // pre-seeded with high-confidence partial-cohort anchors so degree-4 anonymous
         // equations (`tx_node_id == 0`) immediately reduce to degree-2 peelable equations.
-        let mut full_mask = BitMask192::empty();
+        let mut full_mask = PoolMask::empty();
         for i in 0..pkt_count {
             full_mask.set(i);
         }
@@ -565,7 +565,7 @@ impl DistillerWorkspace {
         pkt_rx_seq: &mut [u16; MAX_POOL],
         cur_seq: u16,
         pkt_count: usize,
-        initial_mask: BitMask192,
+        initial_mask: PoolMask,
         refresh_seq: bool,
         use_soft_anchors: bool,
         k: usize,
@@ -589,8 +589,8 @@ impl DistillerWorkspace {
 
 
         let mut now_pile = initial_mask;
-        let mut later_pile = BitMask192::empty();
-        let mut priority_pile = BitMask192::empty();
+        let mut later_pile = PoolMask::empty();
+        let mut priority_pile = PoolMask::empty();
 
         for flush in 0..=MAX_STALL_FLUSHES {
             let start_offset = (flush.wrapping_mul(17).wrapping_add(flush)) % pkt_count;
@@ -755,7 +755,7 @@ impl DistillerWorkspace {
             for w in 0..POOL_MASK_WORDS {
                 now_pile.0[w] |= later_pile.0[w];
             }
-            later_pile = BitMask192::empty();
+            later_pile = PoolMask::empty();
         }
 
         if refresh_seq {
@@ -1012,7 +1012,7 @@ impl DistillerWorkspace {
         &mut self,
         packets: &[RawPacket; MAX_POOL],
         pkt_count: usize,
-        active_mask: &BitMask192,
+        active_mask: &PoolMask,
         k: usize,
         mask_words: usize,
         sym_words: usize,
