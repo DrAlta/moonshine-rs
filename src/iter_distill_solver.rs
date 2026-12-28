@@ -1774,7 +1774,6 @@ mod tests {
         );
     }
 
-    /*
     #[test]
     fn test_four_way_collision_via_later_pile() {
         use crate::packet_header::{decode_wire_frame, derive_sizing, encode_wire_frame};
@@ -1857,5 +1856,5 @@ mod tests {
             );
         }
     }
-    */
+    
 }
