@@ -234,10 +234,117 @@ impl BoundedTable {
     }
 }
 
+/// Persistent incremental GF(2) echelon pivot table (`~5.5 KB` static RAM) for cohort-isolated
+/// Gaussian elimination. Each new row reduces against existing pivots in `O(K · W)`, redundant
+/// rows (`rc.is_zero()`) are discarded immediately, and back-substitution runs only when
+/// `rank == full_data_blocks`.
+struct IncrementalGeBasis {
+    cohort_id: u64,
+    bundle_len: usize,
+    rank: usize,
+    inserted_mask: BitMask192,
+    basis_coeff: [CoeffMask96; MAX_K],
+    basis_data: [[u32; MAX_SYM_WORDS]; MAX_K],
+    has_pivot: [bool; MAX_K],
+}
+
+impl IncrementalGeBasis {
+    const fn new() -> Self {
+        Self {
+            cohort_id: 0,
+            bundle_len: 0,
+            rank: 0,
+            inserted_mask: BitMask192::empty(),
+            basis_coeff: [CoeffMask96::empty(); MAX_K],
+            basis_data: [[0u32; MAX_SYM_WORDS]; MAX_K],
+            has_pivot: [false; MAX_K],
+        }
+    }
+
+    fn reset(&mut self, cohort_id: u64, bundle_len: usize) {
+        self.cohort_id = cohort_id;
+        self.bundle_len = bundle_len;
+        self.rank = 0;
+        self.inserted_mask = BitMask192::empty();
+        self.has_pivot = [false; MAX_K];
+    }
+
+    /// Inserts a reduced row `(rc, rd)` into the echelon basis in `O(K · W)`.
+    /// Discards linearly dependent rows immediately (`rc.is_zero()`).
+    fn insert_row(
+        &mut self,
+        mut rc: CoeffMask96,
+        mut rd: [u32; MAX_SYM_WORDS],
+        mask_words: usize,
+        sym_words: usize,
+        full_data_blocks: usize,
+    ) -> bool {
+        while let Some(lead) = rc.first_set(mask_words) {
+            if lead >= full_data_blocks {
+                break;
+            }
+            if self.has_pivot[lead] {
+                for mw in 0..mask_words {
+                    rc.0[mw] ^= self.basis_coeff[lead].0[mw];
+                }
+                let p_data = self.basis_data[lead];
+                xor_words_in_place(&mut rd, &p_data, sym_words);
+            } else {
+                self.basis_coeff[lead] = rc;
+                self.basis_data[lead] = rd;
+                self.has_pivot[lead] = true;
+                self.rank += 1;
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Runs back-substitution once `rank == full_data_blocks` and writes all solved unit
+    /// blocks into `table`.
+    fn back_substitute_into_table(
+        &mut self,
+        table: &mut BoundedTable,
+        mask_words: usize,
+        sym_words: usize,
+        full_data_blocks: usize,
+        bundle_len: usize,
+    ) -> bool {
+        if self.rank < full_data_blocks {
+            return false;
+        }
+        let mut any_inserted = false;
+        for col in (0..full_data_blocks).rev() {
+            if !self.has_pivot[col] {
+                continue;
+            }
+            let pivot_data = self.basis_data[col];
+            for above_col in 0..col {
+                if self.has_pivot[above_col] && self.basis_coeff[above_col].test(col) {
+                    for mw in 0..mask_words {
+                        self.basis_coeff[above_col].0[mw] ^= self.basis_coeff[col].0[mw];
+                    }
+                    xor_words_in_place(&mut self.basis_data[above_col], &pivot_data, sym_words);
+                }
+            }
+            if self.basis_coeff[col].weight(mask_words) == 1
+                && matches!(
+                    table.insert(col, &pivot_data, sym_words, bundle_len),
+                    InsertResult::Inserted
+                )
+            {
+                any_inserted = true;
+            }
+        }
+        any_inserted
+    }
+}
+
 /// Zero-heap `#[no_std]` Bounded-Slot Iterative Distilling Solver implementing
 /// the verified Lean 4 `DistillingSolver` + `IterativeDistillation` algorithm.
 pub struct DistillerWorkspace {
     table: BoundedTable,
+    ge_basis: IncrementalGeBasis,
 }
 
 impl Default for DistillerWorkspace {
@@ -250,13 +357,15 @@ impl DistillerWorkspace {
     pub const fn new() -> Self {
         Self {
             table: BoundedTable::new(),
+            ge_basis: IncrementalGeBasis::new(),
         }
     }
 
     pub fn reset(&mut self) {
         self.table.counts = [0u8; MAX_K];
+        self.ge_basis.reset(0, 0);
     }
-
+    
     /// Runs one Bounded-Slot Capture + SIC distillation step over `packets[..pkt_count]`.
     /// First attempts fast zero-cross-term distillation per distinct `tx_node_id` cohort
     /// (`distill_subset`), then falls back to mixed-pool Capture + SIC across all packets.
@@ -518,6 +627,7 @@ impl DistillerWorkspace {
                         sym_words,
                         &out_buf[..bundle_len],
                     );
+                    self.ge_basis.reset(0, 0);
                     return DistillOutcome::DistilledOne {
                         new_len,
                         bytes_written: bundle_len,
@@ -800,8 +910,9 @@ impl DistillerWorkspace {
         false
     }
 
-    /// Fast pairwise weight-1 cancellation + GF(2) Gauss-Jordan elimination fallback over
-    /// residual equations (after substituting known padding and 1-slot confirmed candidates).
+    /// Incremental cohort GF(2) echelon reduction (`O(K · W)` per new packet, discarding
+    /// redundant rows immediately and back-substituting only once `rank == full_data_blocks`),
+    /// with pairwise + residual Gauss-Jordan fallback for anonymous mixed pools (`tx_node_id == 0`).
     #[allow(clippy::too_many_arguments)]
     fn gaussian_elimination_step(
         &mut self,
@@ -814,6 +925,61 @@ impl DistillerWorkspace {
         full_data_blocks: usize,
         bundle_len: usize,
     ) -> bool {
+        // Check whether `active_mask` isolates a single non-zero `tx_node_id` cohort
+        let mut cohort_id = 0u64;
+        let mut single_cohort = true;
+        for p_idx in 0..pkt_count {
+            if !active_mask.test(p_idx) {
+                continue;
+            }
+            let nid = packets[p_idx].tx_node_id;
+            if nid == 0 {
+                single_cohort = false;
+                break;
+            }
+            if cohort_id == 0 {
+                cohort_id = nid;
+            } else if nid != cohort_id {
+                single_cohort = false;
+                break;
+            }
+        }
+
+        if single_cohort && cohort_id != 0 {
+            if self.ge_basis.cohort_id != cohort_id || self.ge_basis.bundle_len != bundle_len {
+                self.ge_basis.reset(cohort_id, bundle_len);
+            }
+
+            for p_idx in 0..pkt_count {
+                if !active_mask.test(p_idx) || self.ge_basis.inserted_mask.test(p_idx) {
+                    continue;
+                }
+                self.ge_basis.inserted_mask.set(p_idx);
+
+                let mut rc = packets[p_idx].coeff;
+                let mut rd = packets[p_idx].data;
+                self.table
+                    .strip_known_padding(&mut rc, &mut rd, k, full_data_blocks, sym_words);
+
+                // Linearly dependent rows (`rc.is_zero()`) are discarded immediately in O(K · W)
+                self.ge_basis
+                    .insert_row(rc, rd, mask_words, sym_words, full_data_blocks);
+            }
+
+            // Back-substitution runs ONLY at the exact moment `rank == full_data_blocks`
+            if self.ge_basis.rank == full_data_blocks {
+                return self.ge_basis.back_substitute_into_table(
+                    &mut self.table,
+                    mask_words,
+                    sym_words,
+                    full_data_blocks,
+                    bundle_len,
+                );
+            }
+            return false;
+        }
+
+        // Anonymous / mixed-pool fallback: pairwise weight-1 cancellation + local residual GE
         const MAX_GE_ROWS: usize = 128;
         let mut rem_coeff = [CoeffMask96::empty(); MAX_GE_ROWS];
         let mut rem_data = [[0u32; MAX_SYM_WORDS]; MAX_GE_ROWS];
