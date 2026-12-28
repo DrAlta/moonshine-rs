@@ -340,11 +340,68 @@ impl IncrementalGeBasis {
     }
 }
 
+/// Compact side-cache (`~8.5 KB`) holding high-confidence block candidates (`support >= 2` or
+/// unit GE pivots) harvested from partially solved `tx_node_id` cohorts, used to turn degree-4
+/// anonymous (`tx_node_id == 0`) equations into degree-2 peelable equations in the mixed pass.
+struct SoftAnchorCache {
+    slots: [[[u32; MAX_SYM_WORDS]; MAX_CANDS]; MAX_K],
+    counts: [u8; MAX_K],
+}
+
+impl SoftAnchorCache {
+    const fn new() -> Self {
+        Self {
+            slots: [[[0u32; MAX_SYM_WORDS]; MAX_CANDS]; MAX_K],
+            counts: [0u8; MAX_K],
+        }
+    }
+
+    fn clear(&mut self, k: usize) {
+        self.counts[..k].fill(0);
+    }
+
+    fn record(&mut self, b: usize, cand: &[u32; MAX_SYM_WORDS], sym_words: usize) {
+        let cnt = self.counts[b] as usize;
+        for s in 0..cnt {
+            if words_eq(&self.slots[b][s], cand, sym_words) {
+                return;
+            }
+        }
+        if cnt < MAX_CANDS {
+            self.slots[b][cnt] = *cand;
+            self.counts[b] = (cnt + 1) as u8;
+        }
+    }
+
+    fn apply_to_table(
+        &self,
+        table: &mut BoundedTable,
+        full_data_blocks: usize,
+        sym_words: usize,
+        bundle_len: usize,
+    ) {
+        for b in 0..full_data_blocks {
+            let cnt = self.counts[b] as usize;
+            for s in 0..cnt {
+                if matches!(
+                    table.insert(b, &self.slots[b][s], sym_words, bundle_len),
+                    InsertResult::Inserted
+                ) {
+                    // Mark soft-seeded anchor with support = 2 so it survives initial flush
+                    let idx = (table.counts[b] as usize).saturating_sub(1);
+                    table.support[b][idx] = 2;
+                }
+            }
+        }
+    }
+}
+
 /// Zero-heap `#[no_std]` Bounded-Slot Iterative Distilling Solver implementing
 /// the verified Lean 4 `DistillingSolver` + `IterativeDistillation` algorithm.
 pub struct DistillerWorkspace {
     table: BoundedTable,
     ge_basis: IncrementalGeBasis,
+    soft_anchors: SoftAnchorCache,
 }
 
 impl Default for DistillerWorkspace {
@@ -358,13 +415,27 @@ impl DistillerWorkspace {
         Self {
             table: BoundedTable::new(),
             ge_basis: IncrementalGeBasis::new(),
+            soft_anchors: SoftAnchorCache::new(),
         }
     }
 
     pub fn reset(&mut self) {
         self.table.counts = [0u8; MAX_K];
         self.ge_basis.reset(0, 0);
+        self.soft_anchors.clear(MAX_K);
     }
+
+    /// Harvests corroborated (`support >= 2`) single-cohort block candidates from `self.table`
+    /// into `self.soft_anchors` so anonymous (`tx_node_id == 0`) packets can peel against them.
+    fn harvest_cohort_soft_anchors(&mut self, full_data_blocks: usize, sym_words: usize) {
+        for b in 0..full_data_blocks {
+            if self.table.counts[b] == 1 && self.table.support[b][0] >= 2 {
+                let cand = self.table.slots[b][0];
+                self.soft_anchors.record(b, &cand, sym_words);
+            }
+        }
+    }
+
     
     /// Runs one Bounded-Slot Capture + SIC distillation step over `packets[..pkt_count]`.
     /// First attempts fast zero-cross-term distillation per distinct `tx_node_id` cohort
@@ -402,13 +473,21 @@ impl DistillerWorkspace {
 
         let full_data_blocks = (bundle_len + sym_bytes - 1) / sym_bytes;
 
+        self.soft_anchors.clear(k);
+
         // Fast-path: isolate packets by `tx_node_id` so colliding senders never generate
-        // cross-term candidates in `BoundedTable`.
+        // cross-term candidates in `BoundedTable`. Partial cohorts (`cohort_pkts >= 2`)
+        // export corroborated block candidates into `soft_anchors` for anonymous packets.
         let mut seen_nodes = [0u64; 16];
         let mut seen_count = 0usize;
+        let mut has_anonymous = false;
         for i in 0..pkt_count {
             let nid = packets[i].tx_node_id;
-            if nid == 0 || seen_nodes[..seen_count].contains(&nid) {
+            if nid == 0 {
+                has_anonymous = true;
+                continue;
+            }
+            if seen_nodes[..seen_count].contains(&nid) {
                 continue;
             }
             if seen_count < seen_nodes.len() {
@@ -425,7 +504,7 @@ impl DistillerWorkspace {
                 }
             }
 
-            if cohort_pkts >= full_data_blocks {
+            if cohort_pkts >= 2 {
                 if let DistillOutcome::DistilledOne {
                     new_len,
                     bytes_written,
@@ -435,6 +514,7 @@ impl DistillerWorkspace {
                     cur_seq,
                     pkt_count,
                     cohort_mask,
+                    false,
                     false,
                     k,
                     sym_words,
@@ -447,10 +527,16 @@ impl DistillerWorkspace {
                         bytes_written,
                     };
                 }
+
+                if has_anonymous || seen_count > 1 {
+                    self.harvest_cohort_soft_anchors(full_data_blocks, sym_words);
+                }
             }
         }
 
-        // Fallback: full mixed-pool Capture + SIC across all packets `0..pkt_count`
+        // Fallback: full mixed-pool Capture + SIC across all packets `0..pkt_count`,
+        // pre-seeded with high-confidence partial-cohort anchors so degree-4 anonymous
+        // equations (`tx_node_id == 0`) immediately reduce to degree-2 peelable equations.
         let mut full_mask = BitMask192::empty();
         for i in 0..pkt_count {
             full_mask.set(i);
@@ -462,6 +548,7 @@ impl DistillerWorkspace {
             pkt_count,
             full_mask,
             true,
+            true,
             k,
             sym_words,
             bundle_len,
@@ -469,6 +556,7 @@ impl DistillerWorkspace {
             &verify_inner_crc,
         )
     }
+
 
     #[allow(clippy::too_many_arguments)]
     fn distill_with_mask<F>(
@@ -479,6 +567,7 @@ impl DistillerWorkspace {
         pkt_count: usize,
         initial_mask: BitMask192,
         refresh_seq: bool,
+        use_soft_anchors: bool,
         k: usize,
         sym_words: usize,
         bundle_len: usize,
@@ -493,6 +582,11 @@ impl DistillerWorkspace {
         let full_data_blocks = (bundle_len + sym_bytes - 1) / sym_bytes;
 
         self.table.clear_and_seed(k, sym_words, full_data_blocks);
+        if use_soft_anchors {
+            self.soft_anchors
+                .apply_to_table(&mut self.table, full_data_blocks, sym_words, bundle_len);
+        }
+
 
         let mut now_pile = initial_mask;
         let mut later_pile = BitMask192::empty();
