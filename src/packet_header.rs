@@ -265,6 +265,37 @@ const fn splitmix64(state: &mut u64) -> u64 {
     z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
     z ^ (z >> 31)
 }
+/// Generates a node-specific coprime-strided `pork` sequence over the combined
+/// degree-2 Hamiltonian chain and degree-3 sliding window (`1..=2 * full_data_blocks`),
+/// keeping `pork == 0` reserved for opening/closing bookends.
+#[inline]
+pub fn gen_pork(
+    tx_node_id: u64,
+    t: u16,
+    full_data_blocks: usize,
+) -> u16 {
+    let span = (2 * full_data_blocks).min(PORK_MASK as usize);
+    if span <= 1 {
+        return 1;
+    }
+    if (t as usize) >= span {
+        return (t & PORK_MASK).max(1);
+    }
+    // Use a distinct domain-separation constant from `derive_generator_mask`
+    let mut seed = tx_node_id ^ 0x9E37_79B9_7F4A_7C15;
+    let mut tx_stride = ((splitmix64(&mut seed) as usize) % span).max(1);
+    while gcd(tx_stride, span) != 1 {
+        tx_stride = (tx_stride % span) + 1;
+    }
+    let tx_offset = (splitmix64(&mut seed) as usize) % span;
+
+    let idx = (t as usize)
+        .wrapping_mul(tx_stride)
+        .wrapping_add(tx_offset)
+        % span;
+
+    (1 + idx) as u16
+}
 
 pub fn derive_generator_mask(
     tx_node_id: u64,
@@ -615,6 +646,104 @@ mod codec_tests {
     fn test_multi_repeater_combining_with_bookends() {
         // Tier A: bundle_len = 480 B -> K = 32, full_data_blocks = 31, sym_bytes = 16
         // Neither Repeater A nor Repeater B sends enough packets to solve on its own,
+        // so the decoder must combine strided `gen_pork` packets across different
+        // `tx_node_id`s + `pork == 0` bookends.
+        let bundle_len = 480;
+        let sizing = derive_sizing(bundle_len).unwrap();
+        let encoded_len = bundle_len + BUNDLE_CRC32_BYTES;
+        let full_data_blocks = (encoded_len + sizing.sym_bytes - 1) / sizing.sym_bytes;
+        assert_eq!(full_data_blocks, 31);
+
+        let mut msg = [0u8; 512];
+        make_raw_payload(0x6D, bundle_len, &mut msg);
+
+        let repeater_a = 0x1111_AAAA_0000_0001u64;
+        let repeater_b = 0x2222_BBBB_0000_0002u64;
+
+        let mut rx = TwoStageDecoder::default();
+        let mut wire_buf = [0u8; 64];
+        let mut scratch = [0u8; 512];
+        let mut recovered = [0u8; 512];
+        let mut decoded_count = 0usize;
+        let mut remaining_after_decode = usize::MAX;
+
+        let mut push_pkt =
+
+            |node_id: u64, pork: u16, decoded_cnt: &mut usize, rem_out: &mut usize| {
+                let (len, _) =
+                    encode_wire_frame(node_id, pork, 0, &msg, bundle_len, &mut wire_buf).unwrap();
+                let res = rx.push_wire_frame(
+                    &wire_buf[..len],
+                    &mut scratch,
+                    verify_bundle_crc32,
+
+                    |_, data| {
+                        recovered[..data.len()].copy_from_slice(data);
+                        *decoded_cnt += 1;
+                    },
+                );
+                if let RxStepOutcome::DecodedBundles {
+                    remaining_packets, ..
+                } = res
+                {
+                    *rem_out = remaining_packets;
+                }
+            };
+
+        // 1. Repeater A transmits opening bookend (`pork == 0`) + 17 strided packets (`t = 0..17`) = 18 pkts
+        push_pkt(
+            repeater_a,
+            0,
+            &mut decoded_count,
+            &mut remaining_after_decode,
+        );
+        for t in 0..19u16 {
+            let pork = gen_pork(repeater_a, t, full_data_blocks);
+            push_pkt(
+                repeater_a,
+                pork,
+                &mut decoded_count,
+                &mut remaining_after_decode,
+            );
+        }
+        assert_eq!(
+            decoded_count, 0,
+            "Repeater A alone (18 < 31 blocks) must not decode"
+        );
+
+        // 2. Repeater B transmits 17 strided packets (`t = 0..17`) + closing bookend (`pork == 0`) = 18 pkts
+        //    Total received across both repeaters = 36 packets (`36 & 3 == 0`)
+        for t in 0..19u16 {
+            let pork = gen_pork(repeater_b, t, full_data_blocks);
+            push_pkt(
+                repeater_b,
+                pork,
+                &mut decoded_count,
+                &mut remaining_after_decode,
+            );
+        }
+        push_pkt(
+            repeater_b,
+            0,
+            &mut decoded_count,
+            &mut remaining_after_decode,
+        );
+
+        assert_eq!(
+            decoded_count, 1,
+            "Combining Repeater A + Repeater B `gen_pork` streams + bookends must decode"
+        );
+        assert_eq!(
+            remaining_after_decode, 0,
+            "All packets from both repeaters must be purged once solved"
+        );
+        assert_eq!(&recovered[..bundle_len], &msg[..bundle_len]);
+    }
+
+    #[test]
+    fn test_multi_repeater_combining_with_bookends_2() {
+        // Tier A: bundle_len = 480 B -> K = 32, full_data_blocks = 31, sym_bytes = 16
+        // Neither Repeater A nor Repeater B sends enough packets to solve on its own,
         // so the decoder must combine packets across different `tx_node_id`s + `pork == 0` bookends.
         let bundle_len = 480;
         let mut msg = [0u8; 512];
@@ -674,7 +803,7 @@ mod codec_tests {
         );
 
         // 2. Repeater B transmits complementary second half (`17..=34`) + closing bookend (`pork == 0`) = 19 pkts
-        for pork in 17..=34u16 {
+        for pork in 17..55u16 {
             push_pkt(
                 repeater_b,
                 pork,
