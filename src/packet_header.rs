@@ -611,6 +611,94 @@ mod codec_tests {
         );
         assert_eq!(&recovered[..bundle_len], &msg[..bundle_len]);
     }
+    #[test]
+    fn test_multi_repeater_combining_with_bookends() {
+        // Tier A: bundle_len = 480 B -> K = 32, full_data_blocks = 31, sym_bytes = 16
+        // Neither Repeater A nor Repeater B sends enough packets to solve on its own,
+        // so the decoder must combine packets across different `tx_node_id`s + `pork == 0` bookends.
+        let bundle_len = 480;
+        let mut msg = [0u8; 512];
+        make_raw_payload(0x6D, bundle_len, &mut msg);
+
+        let repeater_a = 0x1111_AAAA_0000_0001u64;
+        let repeater_b = 0x2222_BBBB_0000_0002u64;
+
+        let mut rx = TwoStageDecoder::default();
+        let mut wire_buf = [0u8; 64];
+        let mut scratch = [0u8; 512];
+        let mut recovered = [0u8; 512];
+        let mut decoded_count = 0usize;
+        let mut remaining_after_decode = usize::MAX;
+
+        let mut push_pkt =
+
+            |node_id: u64, pork: u16, decoded_cnt: &mut usize, rem_out: &mut usize| {
+                let (len, _) =
+                    encode_wire_frame(node_id, pork, 0, &msg, bundle_len, &mut wire_buf).unwrap();
+                let res = rx.push_wire_frame(
+                    &wire_buf[..len],
+                    &mut scratch,
+                    verify_bundle_crc32,
+
+                    |_, data| {
+                        recovered[..data.len()].copy_from_slice(data);
+                        *decoded_cnt += 1;
+                    },
+                );
+                if let RxStepOutcome::DecodedBundles {
+                    remaining_packets, ..
+                } = res
+                {
+                    *rem_out = remaining_packets;
+                }
+            };
+
+        // 1. Repeater A transmits opening bookend (`pork == 0`) + first half of chain (`1..=16`) = 17 pkts
+        push_pkt(
+            repeater_a,
+            0,
+            &mut decoded_count,
+            &mut remaining_after_decode,
+        );
+        for pork in 1..=16u16 {
+            push_pkt(
+                repeater_a,
+                pork,
+                &mut decoded_count,
+                &mut remaining_after_decode,
+            );
+        }
+        assert_eq!(
+            decoded_count, 0,
+            "Repeater A alone (17 < 31 blocks) must not decode"
+        );
+
+        // 2. Repeater B transmits complementary second half (`17..=34`) + closing bookend (`pork == 0`) = 19 pkts
+        for pork in 17..=34u16 {
+            push_pkt(
+                repeater_b,
+                pork,
+                &mut decoded_count,
+                &mut remaining_after_decode,
+            );
+        }
+        push_pkt(
+            repeater_b,
+            0,
+            &mut decoded_count,
+            &mut remaining_after_decode,
+        );
+
+        assert_eq!(
+            decoded_count, 1,
+            "Combining Repeater A + Repeater B + bookends must decode the shared bundle"
+        );
+        assert_eq!(
+            remaining_after_decode, 0,
+            "All packets from both repeaters must be purged once solved"
+        );
+        assert_eq!(&recovered[..bundle_len], &msg[..bundle_len]);
+    }
 }
 
 #[cfg(test)]

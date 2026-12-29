@@ -1,6 +1,4 @@
-use crate::two_stage_decoder::{
-    PoolMask, CoeffMask96, MAX_K, MAX_POOL, MAX_SYM_WORDS, RawPacket,
-};
+use crate::two_stage_decoder::{CoeffMask96, MAX_K, MAX_POOL, MAX_SYM_WORDS, PoolMask, RawPacket};
 
 /// Maximum candidate slots per source block (`BoundedTable K W 4`).
 pub const MAX_CANDS: usize = 2;
@@ -383,14 +381,7 @@ impl SoftAnchorCache {
         for b in 0..full_data_blocks {
             let cnt = self.counts[b] as usize;
             for s in 0..cnt {
-                if matches!(
-                    table.insert(b, &self.slots[b][s], sym_words, bundle_len),
-                    InsertResult::Inserted
-                ) {
-                    // Mark soft-seeded anchor with support = 2 so it survives initial flush
-                    let idx = (table.counts[b] as usize).saturating_sub(1);
-                    table.support[b][idx] = 2;
-                }
+                let _ = table.insert(b, &self.slots[b][s], sym_words, bundle_len);
             }
         }
     }
@@ -436,7 +427,6 @@ impl DistillerWorkspace {
         }
     }
 
-    
     /// Runs one Bounded-Slot Capture + SIC distillation step over `packets[..pkt_count]`.
     /// First attempts fast zero-cross-term distillation per distinct `tx_node_id` cohort
     /// (`distill_subset`), then falls back to mixed-pool Capture + SIC across all packets.
@@ -527,7 +517,9 @@ impl DistillerWorkspace {
                 }
 
                 if has_anonymous {
-                    self.harvest_cohort_soft_anchors(full_data_blocks, sym_words);
+                    if cohort_pkts < full_data_blocks {
+                        self.harvest_cohort_soft_anchors(full_data_blocks, sym_words);
+                    }
                 }
             }
         }
@@ -555,7 +547,6 @@ impl DistillerWorkspace {
         )
     }
 
-
     #[allow(clippy::too_many_arguments)]
     fn distill_with_mask<F>(
         &mut self,
@@ -581,10 +572,13 @@ impl DistillerWorkspace {
 
         self.table.clear_and_seed(k, sym_words, full_data_blocks);
         if use_soft_anchors {
-            self.soft_anchors
-                .apply_to_table(&mut self.table, full_data_blocks, sym_words, bundle_len);
+            self.soft_anchors.apply_to_table(
+                &mut self.table,
+                full_data_blocks,
+                sym_words,
+                bundle_len,
+            );
         }
-
 
         let mut now_pile = initial_mask;
         let mut later_pile = PoolMask::empty();

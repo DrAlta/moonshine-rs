@@ -331,9 +331,7 @@ impl TwoStageDecoder {
         let now = self.rx_tick;
         let mut reclaimed = 0usize;
         for b in &mut self.buckets {
-            if b.active
-                && b.pkt_count <= 2
-                && now.wrapping_sub(b.last_rx_tick) > STALE_BUCKET_TICKS
+            if b.active && b.pkt_count <= 2 && now.wrapping_sub(b.last_rx_tick) > STALE_BUCKET_TICKS
             {
                 b.reset();
                 reclaimed += 1;
@@ -427,46 +425,50 @@ impl TwoStageDecoder {
         let mut candidate_syndrome = [[0u32; MAX_SYM_WORDS]; MAX_POOL];
         let mut syndrome_consistent = [true; MAX_POOL];
 
-        let mut record_cycle = |members: &PoolMask, syn: &[u32; MAX_SYM_WORDS], is_zero: bool| {
-            if is_zero {
-                for mw in 0..(MAX_POOL / 32) {
-                    let mut bits = members.0[mw];
-                    while bits != 0 {
-                        let idx = (mw << 5) + (bits.trailing_zeros() as usize);
-                        bits &= bits - 1;
-                        if idx < n {
-                            verified_clean.set(idx);
-                            bucket.pkt_rx_seq[idx] = cur_seq;
+        let mut record_cycle =
+            |members: &PoolMask, syn: &[u32; MAX_SYM_WORDS], is_zero: bool, same_sender: bool| {
+                if is_zero {
+                    // Cross-repeater zero syndromes verify both repeaters sent identical symbols
+                    for mw in 0..(MAX_POOL / 32) {
+                        let mut bits = members.0[mw];
+                        while bits != 0 {
+                            let idx = (mw << 5) + (bits.trailing_zeros() as usize);
+                            bits &= bits - 1;
+                            if idx < n {
+                                verified_clean.set(idx);
+                                bucket.pkt_rx_seq[idx] = cur_seq;
+                            }
+                        }
+                    }
+                } else if same_sender {
+                    // Non-zero syndromes are only RF bit-flips within the same `tx_node_id`;
+                    // across different senders, non-zero syndromes indicate colliding bundles.
+                    for mw in 0..(MAX_POOL / 32) {
+                        let mut bits = members.0[mw];
+                        while bits != 0 {
+                            let idx = (mw << 5) + (bits.trailing_zeros() as usize);
+                            bits &= bits - 1;
+                            if idx >= n || verified_clean.test(idx) {
+                                continue;
+                            }
+                            if suspect_hits[idx] == 0 {
+                                candidate_syndrome[idx][..sym_words]
+                                    .copy_from_slice(&syn[..sym_words]);
+                                suspect_hits[idx] = 1;
+                            } else if candidate_syndrome[idx][..sym_words] == syn[..sym_words] {
+                                suspect_hits[idx] = suspect_hits[idx].saturating_add(1);
+                            } else {
+                                syndrome_consistent[idx] = false;
+                            }
                         }
                     }
                 }
-            } else {
-                for mw in 0..(MAX_POOL / 32) {
-                    let mut bits = members.0[mw];
-                    while bits != 0 {
-                        let idx = (mw << 5) + (bits.trailing_zeros() as usize);
-                        bits &= bits - 1;
-                        if idx >= n || verified_clean.test(idx) {
-                            continue;
-                        }
-                        if suspect_hits[idx] == 0 {
-                            candidate_syndrome[idx][..sym_words].copy_from_slice(&syn[..sym_words]);
-                            suspect_hits[idx] = 1;
-                        } else if candidate_syndrome[idx][..sym_words] == syn[..sym_words] {
-                            suspect_hits[idx] = suspect_hits[idx].saturating_add(1);
-                        } else {
-                            syndrome_consistent[idx] = false;
-                        }
-                    }
-                }
-            }
-        };
+            };
 
         // Pass 1: Fast 2-packet and 3-packet short cycles involving `last`
+        // (allows cross-repeater bookends/chains to verify each other; weights same-sender higher)
+        let last_sender = bucket.packets[last].tx_node_id;
         for i in 0..last {
-            if bucket.packets[i].tx_node_id != bucket.packets[last].tx_node_id {
-                continue;
-            }
             let mut pair_coeff = CoeffMask96::empty();
             for w in 0..mask_words {
                 pair_coeff.0[w] = bucket.packets[i].coeff.0[w] ^ bucket.packets[last].coeff.0[w];
@@ -484,14 +486,14 @@ impl TwoStageDecoder {
                 let mut m = PoolMask::empty();
                 m.set(i);
                 m.set(last);
-                record_cycle(&m, &syn, is_zero);
+
+                let same_sender = last_sender != 0 && bucket.packets[i].tx_node_id == last_sender;
+                record_cycle(&m, &syn, is_zero, same_sender);
+
                 continue;
             }
 
             for j in (i + 1)..last {
-                if bucket.packets[j].tx_node_id != bucket.packets[last].tx_node_id {
-                    continue;
-                }
                 if (0..mask_words).any(|w| pair_coeff.0[w] != bucket.packets[j].coeff.0[w]) {
                     continue;
                 }
@@ -509,7 +511,10 @@ impl TwoStageDecoder {
                 m.set(i);
                 m.set(j);
                 m.set(last);
-                record_cycle(&m, &syn, is_zero);
+                let same_sender = last_sender != 0
+                    && bucket.packets[i].tx_node_id == last_sender
+                    && bucket.packets[j].tx_node_id == last_sender;
+                record_cycle(&m, &syn, is_zero, same_sender);
             }
         }
 
@@ -558,6 +563,10 @@ impl TwoStageDecoder {
                         let idx = (mw << 5) + (bits.trailing_zeros() as usize);
                         bits &= bits - 1;
                         let sid = bucket.packets[idx].tx_node_id;
+                        if sid == 0 {
+                            same_sender = false;
+                            break;
+                        }
                         if first_sender == 0 {
                             first_sender = sid;
                         } else if sid != first_sender {
@@ -569,9 +578,7 @@ impl TwoStageDecoder {
                         break;
                     }
                 }
-                if is_zero || same_sender {
-                    record_cycle(&members, &rd, is_zero);
-                }
+                record_cycle(&members, &rd, is_zero, same_sender);
             }
         }
 
@@ -676,48 +683,47 @@ impl TwoStageDecoder {
         // Stage 1: Iterative Syndrome Peeling (RF bit-flip correction & cycle cohort refresh)
         let repaired_packets = Self::syndrome_peel_bucket(bucket);
 
-        // Stage 2: Pre-check `pkt_count >= K + 2`, modulo-4 cadence, AND full bitmask union coverage
-        // before running Capture + SIC distillation.
+        // Stage 2: Pre-check `pkt_count >= K + 2`, modulo-4 arrival cadence (on initial entry),
+        // AND full bitmask union coverage before running Capture + SIC distillation.
         let mut decoded_count = 0usize;
 
-        while bucket.pkt_count >= sizing.k + 2
-            && (bucket.pkt_count & 3) == 0
-            && bucket.covers_all_data_blocks()
-        {
-            match self.solver.distill_step(
-                &mut bucket.packets,
-                &mut bucket.pkt_rx_seq,
-                cur_seq,
-                bucket.pkt_count,
-                sizing.k,
-                sizing.sym_words,
-                encoded_len,
-                scratch_out,
-                &verify_inner_crc,
-            ) {
-                DistillOutcome::DistilledOne { new_len, .. } => {
-                    bucket.pkt_count = new_len;
-                    bucket.verified_clean = PoolMask::empty();
+        if (bucket.pkt_count & 3) == 0 {
+            while bucket.pkt_count >= sizing.k + 2 && bucket.covers_all_data_blocks() {
+                match self.solver.distill_step(
+                    &mut bucket.packets,
+                    &mut bucket.pkt_rx_seq,
+                    cur_seq,
+                    bucket.pkt_count,
+                    sizing.k,
+                    sizing.sym_words,
+                    encoded_len,
+                    scratch_out,
+                    &verify_inner_crc,
+                ) {
+                    DistillOutcome::DistilledOne { new_len, .. } => {
+                        bucket.pkt_count = new_len;
+                        bucket.verified_clean = PoolMask::empty();
 
-                    bucket.union_mask = CoeffMask96::empty();
-                    for i in 0..new_len {
-                        for mw in 0..mask_words {
-                            bucket.union_mask.0[mw] |= bucket.packets[i].coeff.0[mw];
+                        bucket.union_mask = CoeffMask96::empty();
+                        for i in 0..new_len {
+                            for mw in 0..mask_words {
+                                bucket.union_mask.0[mw] |= bucket.packets[i].coeff.0[mw];
+                            }
+                        }
+
+                        let msg_crc =
+                            crate::packet_header::compute_bundle_crc32(&scratch_out[..payload_len]);
+                        let sig = (hdr.bundle_len, msg_crc);
+                        if !self.recent_decoded.contains(&sig) {
+                            self.recent_decoded[self.recent_cursor] = sig;
+                            self.recent_cursor = (self.recent_cursor + 1) % RECENT_DECODED_CAP;
+                            decoded_count += 1;
+                            on_bundle_decoded(&hdr, &scratch_out[..payload_len]);
                         }
                     }
-
-                    let msg_crc =
-                        crate::packet_header::compute_bundle_crc32(&scratch_out[..payload_len]);
-                    let sig = (hdr.bundle_len, msg_crc);
-                    if !self.recent_decoded.contains(&sig) {
-                        self.recent_decoded[self.recent_cursor] = sig;
-                        self.recent_cursor = (self.recent_cursor + 1) % RECENT_DECODED_CAP;
-                        decoded_count += 1;
-                        on_bundle_decoded(&hdr, &scratch_out[..payload_len]);
+                    DistillOutcome::NeedMoreSymbols | DistillOutcome::InvalidParams => {
+                        break;
                     }
-                }
-                DistillOutcome::NeedMoreSymbols | DistillOutcome::InvalidParams => {
-                    break;
                 }
             }
         }
