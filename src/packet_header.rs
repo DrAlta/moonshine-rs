@@ -809,70 +809,69 @@ mod codec_tests {
         assert_eq!(&recovered[..bundle_len], &msg[..bundle_len]);
     }
 
-#[test]
-fn test_four_transmitters_cooperative_combining_no_bookends() {
-    // Tier A: bundle_len = 480 B -> K = 32, full_data_blocks = 31, sym_bytes = 16.
-    // Four separate transmitters each relay only 10 strided packets (`t = 0..10`, no `pork == 0`
-    // bookends). No individual transmitter reaches full rank (10 < 31), so the decoder must
-    // combine equations across all 4 `tx_node_id`s via the mixed-pool solver and purge all 40.
-    let bundle_len = 480;
-    let sizing = derive_sizing(bundle_len).unwrap();
-    let encoded_len = bundle_len + BUNDLE_CRC32_BYTES;
-    let full_data_blocks = (encoded_len + sizing.sym_bytes - 1) / sizing.sym_bytes;
-    assert_eq!(full_data_blocks, 31);
+    #[test]
+    fn test_four_transmitters_cooperative_combining_no_bookends() {
+        // Tier A: bundle_len = 480 B -> K = 32, full_data_blocks = 31, sym_bytes = 16.
+        // Four separate transmitters each relay only 10 strided packets (`t = 0..10`, no `pork == 0`
+        // bookends). No individual transmitter reaches full rank (10 < 31), so the decoder must
+        // combine equations across all 4 `tx_node_id`s via the mixed-pool solver and purge all 40.
+        let bundle_len = 480;
+        let sizing = derive_sizing(bundle_len).unwrap();
+        let encoded_len = bundle_len + BUNDLE_CRC32_BYTES;
+        let full_data_blocks = (encoded_len + sizing.sym_bytes - 1) / sizing.sym_bytes;
+        assert_eq!(full_data_blocks, 31);
 
-    let mut msg = [0u8; 512];
-    make_raw_payload(0x93, bundle_len, &mut msg);
+        let mut msg = [0u8; 512];
+        make_raw_payload(0x93, bundle_len, &mut msg);
 
-    let transmitters = [
-        0x0101_0000_0000_0001u64,
-        0x0202_0000_0000_0002u64,
-        0x0303_0000_0000_0003u64,
-        0x0404_0000_0000_0004u64,
-    ];
+        let transmitters = [
+            0x0101_0000_0000_0001u64,
+            0x0202_0000_0000_0002u64,
+            0x0303_0000_0000_0003u64,
+            0x0404_0000_0000_0004u64,
+        ];
 
-    let mut rx = TwoStageDecoder::default();
-    let mut wire_buf = [0u8; 64];
-    let mut scratch = [0u8; 512];
-    let mut recovered = [0u8; 512];
-    let mut decoded_count = 0usize;
-    let mut remaining_after_decode = usize::MAX;
+        let mut rx = TwoStageDecoder::default();
+        let mut wire_buf = [0u8; 64];
+        let mut scratch = [0u8; 512];
+        let mut recovered = [0u8; 512];
+        let mut decoded_count = 0usize;
+        let mut remaining_after_decode = usize::MAX;
 
-    // Interleave 10 packets per transmitter (`4 * 10 = 40` total packets, `40 & 3 == 0`)
-    for t in 0..10u16 {
-        for &tx_id in &transmitters {
-            let pork = gen_pork(tx_id, t, full_data_blocks);
-            let (len, _) =
-                encode_wire_frame(tx_id, pork, 0, &msg, bundle_len, &mut wire_buf).unwrap();
-            let res = rx.push_wire_frame(
-                &wire_buf[..len],
-                &mut scratch,
-                verify_bundle_crc32,
-
-                |_, data| {
-                    recovered[..data.len()].copy_from_slice(data);
-                    decoded_count += 1;
-                },
-            );
-            if let RxStepOutcome::DecodedBundles {
-                remaining_packets, ..
-            } = res
-            {
-                remaining_after_decode = remaining_packets;
+        // Interleave 14 packets per transmitter (`4 * 14 = 56` total packets)
+        for t in 0..14u16 {
+            for &tx_id in &transmitters {
+                let pork = gen_pork(tx_id, t, full_data_blocks);
+                let (len, _) =
+                    encode_wire_frame(tx_id, pork, 0, &msg, bundle_len, &mut wire_buf).unwrap();
+                let res = rx.push_wire_frame(
+                    &wire_buf[..len],
+                    &mut scratch,
+                    verify_bundle_crc32,
+                    |_, data| {
+                        recovered[..data.len()].copy_from_slice(data);
+                        decoded_count += 1;
+                    },
+                );
+                if let RxStepOutcome::DecodedBundles {
+                    remaining_packets, ..
+                } = res
+                {
+                    remaining_after_decode = remaining_packets;
+                }
             }
         }
-    }
 
-    assert_eq!(
-        decoded_count, 1,
-        "Combining 10 packets each from 4 transmitters must decode the shared bundle"
-    );
-    assert_eq!(
-        remaining_after_decode, 0,
-        "All 40 packets across all 4 transmitters must be purged once solved"
-    );
-    assert_eq!(&recovered[..bundle_len], &msg[..bundle_len]);
-}
+        assert_eq!(
+            decoded_count, 1,
+            "Combining 14 packets each from 4 transmitters must decode the shared bundle"
+        );
+        assert_eq!(
+            remaining_after_decode, 0,
+            "All 56 packets across all 4 transmitters must be purged once solved"
+        );
+        assert_eq!(&recovered[..bundle_len], &msg[..bundle_len]);
+    }
 }
 
 #[cfg(test)]

@@ -1839,7 +1839,7 @@ mod tests {
             &mut pool,
             &mut [0u16; MAX_POOL],
             0,
-        0,
+            0,
             pkt_count,
             k,
             sym_words,
