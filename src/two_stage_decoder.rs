@@ -286,9 +286,7 @@ impl LengthBucket {
     /// Trailing 100%-padded blocks (`full_data_blocks..sizing.k`) are deterministically
     /// known and do not require incoming packet coverage.
     #[inline]
-    pub fn covers_all_data_blocks(&self) -> bool {
-        let encoded_len = (self.bundle_len as usize) + crate::packet_header::BUNDLE_CRC32_BYTES;
-        let full_data_blocks = (encoded_len + self.sizing.sym_bytes - 1) / self.sizing.sym_bytes;
+    pub fn covers_all_data_blocks(&self, full_data_blocks: usize) -> bool {
         self.union_mask.covers_prefix(full_data_blocks)
     }
 }
@@ -665,7 +663,7 @@ impl TwoStageDecoder {
         // Advance bucket-local packet arrival counter and sweep expired orphan cohorts
         bucket.bucket_rx_seq = bucket.bucket_rx_seq.wrapping_add(1);
         let cur_seq = bucket.bucket_rx_seq;
-        let max_pkt_age = (sizing.k as u16) * 3;
+        let max_pkt_age = (full_data_blocks as u16) * 3;
         bucket.evict_expired_packets(cur_seq, max_pkt_age);
 
         if bucket.pkt_count >= MAX_POOL {
@@ -682,17 +680,22 @@ impl TwoStageDecoder {
 
         // Stage 1: Iterative Syndrome Peeling (RF bit-flip correction & cycle cohort refresh)
         let repaired_packets = Self::syndrome_peel_bucket(bucket);
-
-        // Stage 2: Pre-check `pkt_count >= K + 2`, modulo-4 arrival cadence (on initial entry),
-        // AND full bitmask union coverage before running Capture + SIC distillation.
+        if repaired_packets > 0 {
+            self.solver.reset();
+        }
+        // Stage 2: Pre-check `pkt_count >= full_data_blocks + 2`, modulo-4 arrival cadence
+        // (on initial entry), AND full bitmask union coverage before running Capture + SIC.
         let mut decoded_count = 0usize;
 
         if (bucket.pkt_count & 3) == 0 {
-            while bucket.pkt_count >= sizing.k + 2 && bucket.covers_all_data_blocks() {
+            while bucket.pkt_count >= full_data_blocks + 2
+                && bucket.covers_all_data_blocks(full_data_blocks)
+            {
                 match self.solver.distill_step(
                     &mut bucket.packets,
                     &mut bucket.pkt_rx_seq,
                     cur_seq,
+                    pkt.tx_node_id,
                     bucket.pkt_count,
                     sizing.k,
                     sizing.sym_words,

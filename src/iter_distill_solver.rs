@@ -436,6 +436,7 @@ impl DistillerWorkspace {
         packets: &mut [RawPacket; MAX_POOL],
         pkt_rx_seq: &mut [u16; MAX_POOL],
         cur_seq: u16,
+        active_sender: u64,
         pkt_count: usize,
         k: usize,
         sym_words: usize,
@@ -500,6 +501,7 @@ impl DistillerWorkspace {
                     packets,
                     pkt_rx_seq,
                     cur_seq,
+                    0,
                     pkt_count,
                     cohort_mask,
                     false,
@@ -535,6 +537,7 @@ impl DistillerWorkspace {
             packets,
             pkt_rx_seq,
             cur_seq,
+            active_sender,
             pkt_count,
             full_mask,
             true,
@@ -553,6 +556,7 @@ impl DistillerWorkspace {
         packets: &mut [RawPacket; MAX_POOL],
         pkt_rx_seq: &mut [u16; MAX_POOL],
         cur_seq: u16,
+        active_sender: u64,
         pkt_count: usize,
         initial_mask: PoolMask,
         refresh_seq: bool,
@@ -586,8 +590,7 @@ impl DistillerWorkspace {
         let mut ge_aborted = false;
 
         for flush in 0..=MAX_STALL_FLUSHES {
-
-        let start_offset = (flush.wrapping_mul(17).wrapping_add(flush)) % pkt_count;
+            let start_offset = (flush.wrapping_mul(17).wrapping_add(flush)) % pkt_count;
 
             loop {
                 let mut progress = false;
@@ -756,25 +759,11 @@ impl DistillerWorkspace {
 
         if refresh_seq {
             for pkt_idx in 0..pkt_count {
-                if !initial_mask.test(pkt_idx) {
+                if !initial_mask.test(pkt_idx) || now_pile.test(pkt_idx) {
                     continue;
                 }
-                let mut touches_active = false;
-                for mw in 0..mask_words {
-                    let mut bits = packets[pkt_idx].coeff.0[mw];
-                    while bits != 0 {
-                        let b = (mw << 5) + (bits.trailing_zeros() as usize);
-                        bits &= bits - 1;
-                        if b < full_data_blocks && self.table.counts[b] > 0 {
-                            touches_active = true;
-                            break;
-                        }
-                    }
-                    if touches_active {
-                        break;
-                    }
-                }
-                if touches_active {
+                let nid = packets[pkt_idx].tx_node_id;
+                if nid == 0 || nid == active_sender {
                     pkt_rx_seq[pkt_idx] = cur_seq;
                 }
             }
@@ -1328,7 +1317,6 @@ impl DistillerWorkspace {
         false
     }
 
-
     #[allow(clippy::too_many_arguments)]
     fn branch_unassigned<F>(
         &self,
@@ -1833,6 +1821,7 @@ mod tests {
             &mut pool,
             &mut [0u16; MAX_POOL],
             0,
+        0,
             pkt_count,
             k,
             sym_words,
@@ -1888,6 +1877,7 @@ mod tests {
             match ws.distill_step(
                 &mut pool,
                 &mut [0u16; MAX_POOL],
+                0,
                 0,
                 pool_len,
                 k,
@@ -1955,6 +1945,7 @@ mod tests {
             &mut pool,
             &mut [0u16; MAX_POOL],
             0,
+            0,
             pool_len,
             k,
             sym_words,
@@ -2017,6 +2008,7 @@ mod tests {
                 &mut pool,
                 &mut [0u16; MAX_POOL],
                 0,
+                0,
                 pool_len,
                 k,
                 sym_words,
@@ -2061,6 +2053,7 @@ mod tests {
         let res = ws.distill_step(
             &mut pool,
             &mut [0u16; MAX_POOL],
+            0,
             0,
             3,
             k,
@@ -2176,6 +2169,7 @@ mod tests {
             match ws.distill_step(
                 &mut pool,
                 &mut [0u16; MAX_POOL],
+                0,
                 0,
                 pool_len,
                 sizing.k,
