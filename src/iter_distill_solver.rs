@@ -1250,6 +1250,7 @@ impl DistillerWorkspace {
 
         let hub_block = if full_data_blocks > 0 { order[0] } else { 0 };
         let hub_cnt = self.table.counts[hub_block] as usize;
+        let min_required_eqs = pkt_count.saturating_sub(full_data_blocks).min(2);
 
         for seed_slot in 0..hub_cnt {
             let mut assigned = [None::<u8>; MAX_K];
@@ -1269,6 +1270,7 @@ impl DistillerWorkspace {
                 mask_words,
                 sym_words,
                 bundle_len,
+                min_required_eqs,
                 out_buf,
                 &mut nodes,
                 verify_inner_crc,
@@ -1292,6 +1294,7 @@ impl DistillerWorkspace {
         mask_words: usize,
         sym_words: usize,
         bundle_len: usize,
+        min_required_eqs: usize,
         out_buf: &mut [u8],
         nodes: &mut usize,
         verify_inner_crc: &F,
@@ -1500,6 +1503,7 @@ impl DistillerWorkspace {
                     mask_words,
                     sym_words,
                     bundle_len,
+                    min_required_eqs,
                     out_buf,
                     nodes,
                     verify_inner_crc,
@@ -1511,8 +1515,13 @@ impl DistillerWorkspace {
             return false;
         }
 
+        if satisfied_eqs < min_required_eqs {
+            return false;
+        }
+
         // Unpack candidate message, verify deterministic padding, and run inner CRC-32 check
         let sym_bytes = sym_words * 4;
+
         for b in 0..k {
             let slot = assigned[b].unwrap() as usize;
             let c_data = &self.table.slots[b][slot];

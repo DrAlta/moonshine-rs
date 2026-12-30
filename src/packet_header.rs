@@ -99,9 +99,6 @@ pub fn verify_bundle_crc32(encoded_buf: &[u8]) -> bool {
 
 /// Derives `(K, sym_words, sym_bytes)` directly from `bundle_len` (`1..=4096` usable
 /// application bytes), accounting for the mandatory 4-byte trailing CRC-32 (`encoded_len = bundle_len + 4`, `5..=4100` B):
-///
-/// * **Tier A (`encoded_len` `5..=1024` B -> `bundle_len` `1..=1020` B, `K = 32`):**
-/// * **Tier B (`encoded_len` `1025..=4100` B -> `bundle_len` `1021..=4096` B, `K = 96`):**
 #[inline]
 pub const fn derive_sizing(bundle_len: usize) -> Option<SizingParams> {
     if bundle_len == 0 || bundle_len > MAX_BUNDLE_LEN {
@@ -109,27 +106,21 @@ pub const fn derive_sizing(bundle_len: usize) -> Option<SizingParams> {
     }
 
     let encoded_len = bundle_len + BUNDLE_CRC32_BYTES;
+    let tier_a_data_blocks = TIER_A_K - 1; // 31 (`block 31` is always deterministic anchor padding)
 
-    // Require at least 1 full deterministic padding block (`<= 31 * 32 = 992 B` in Tier A)
-    if encoded_len <= 31 * 32 {
-        let sym_words = if encoded_len <= 31 * 4 {
-            1 // 4 bytes (`full_data_blocks <= 31`, block 31 is always padding)
-        } else if encoded_len <= 31 * 8 {
-            2 // 8 bytes (`full_data_blocks <= 31`, block 31 is always padding)
-        } else if encoded_len <= 31 * 16 {
-            4 // 16 bytes (`full_data_blocks <= 31`, block 31 is always padding)
-        } else {
-            8 // 32 bytes (`full_data_blocks <= 31`, block 31 is always padding)
-        };
+    // Tier A: uniform 4-byte (`1 u32` word) steps from 4 B (`120 B` payload) up to 44 B (`1,360 B` payload, `1,364 B` encoded)
+    if encoded_len <= tier_a_data_blocks * 44 {
+        let min_bytes = (encoded_len + tier_a_data_blocks - 1) / tier_a_data_blocks;
+        let sym_words = (min_bytes + 3) >> 2;
         Some(SizingParams {
             k: TIER_A_K,
             sym_words,
             sym_bytes: sym_words * 4,
         })
     } else {
-        // Divide by `TIER_B_K - 1` (`95`) so block `95` is ALWAYS 100% deterministic padding
-        // (`ceil(4100 / 95) = 44 B` -> still fits inside `11` words at `4096 B`!)
-        let min_bytes = (encoded_len + (TIER_B_K - 1) - 1) / (TIER_B_K - 1);
+        // Tier B: uniform 4-byte steps from 20 B (`1,896 B` payload) up to 44 B (`4,092 B` max payload, `4,100 B` encoded -> `ceil(4100 / 95) = 44 B`)
+        let tier_b_data_blocks = TIER_B_K - 1; // 95 (`block 95` is always deterministic anchor padding)
+        let min_bytes = (encoded_len + tier_b_data_blocks - 1) / tier_b_data_blocks;
         let sym_words = (min_bytes + 3) >> 2;
         Some(SizingParams {
             k: TIER_B_K,
@@ -269,11 +260,7 @@ const fn splitmix64(state: &mut u64) -> u64 {
 /// degree-2 Hamiltonian chain and degree-3 sliding window (`1..=2 * full_data_blocks`),
 /// keeping `pork == 0` reserved for opening/closing bookends.
 #[inline]
-pub fn gen_pork(
-    tx_node_id: u64,
-    t: u16,
-    full_data_blocks: usize,
-) -> u16 {
+pub fn gen_pork(tx_node_id: u64, t: u16, full_data_blocks: usize) -> u16 {
     let span = (2 * full_data_blocks).min(PORK_MASK as usize);
     if span <= 1 {
         return 1;
@@ -289,10 +276,7 @@ pub fn gen_pork(
     }
     let tx_offset = (splitmix64(&mut seed) as usize) % span;
 
-    let idx = (t as usize)
-        .wrapping_mul(tx_stride)
-        .wrapping_add(tx_offset)
-        % span;
+    let idx = (t as usize).wrapping_mul(tx_stride).wrapping_add(tx_offset) % span;
 
     (1 + idx) as u16
 }
@@ -668,7 +652,6 @@ mod codec_tests {
         let mut remaining_after_decode = usize::MAX;
 
         let mut push_pkt =
-
             |node_id: u64, pork: u16, decoded_cnt: &mut usize, rem_out: &mut usize| {
                 let (len, _) =
                     encode_wire_frame(node_id, pork, 0, &msg, bundle_len, &mut wire_buf).unwrap();
@@ -676,7 +659,6 @@ mod codec_tests {
                     &wire_buf[..len],
                     &mut scratch,
                     verify_bundle_crc32,
-
                     |_, data| {
                         recovered[..data.len()].copy_from_slice(data);
                         *decoded_cnt += 1;
@@ -760,7 +742,6 @@ mod codec_tests {
         let mut remaining_after_decode = usize::MAX;
 
         let mut push_pkt =
-
             |node_id: u64, pork: u16, decoded_cnt: &mut usize, rem_out: &mut usize| {
                 let (len, _) =
                     encode_wire_frame(node_id, pork, 0, &msg, bundle_len, &mut wire_buf).unwrap();
@@ -768,7 +749,6 @@ mod codec_tests {
                     &wire_buf[..len],
                     &mut scratch,
                     verify_bundle_crc32,
-
                     |_, data| {
                         recovered[..data.len()].copy_from_slice(data);
                         *decoded_cnt += 1;
@@ -920,7 +900,7 @@ mod tests {
 
     #[test]
     fn test_two_tier_sizing_grid() {
-        // Tier A: K = 32, power-of-2 symbol sizes over `encoded_len = bundle_len + 4 <= 31 * 32`
+        // Tier A: K = 32, uniform 4-byte symbol steps over `encoded_len = bundle_len + 4 <= 31 * 44`
         assert_eq!(
             derive_sizing(1),
             Some(SizingParams {
@@ -935,7 +915,7 @@ mod tests {
                 k: 32,
                 sym_words: 1,
                 sym_bytes: 4
-            }) // 120 + 4 = 124 B (block 31 is padding)
+            }) // 120 + 4 = 124 B = 31 * 4
         );
         assert_eq!(
             derive_sizing(121),
@@ -943,7 +923,15 @@ mod tests {
                 k: 32,
                 sym_words: 2,
                 sym_bytes: 8
-            }) // 121 + 4 = 125 B
+            }) // 121 + 4 = 125 B -> 8 B
+        );
+        assert_eq!(
+            derive_sizing(368),
+            Some(SizingParams {
+                k: 32,
+                sym_words: 3,
+                sym_bytes: 12
+            }) // 368 + 4 = 372 B = 31 * 12
         );
         assert_eq!(
             derive_sizing(492),
@@ -954,6 +942,14 @@ mod tests {
             }) // 492 + 4 = 496 B = 31 * 16
         );
         assert_eq!(
+            derive_sizing(616),
+            Some(SizingParams {
+                k: 32,
+                sym_words: 5,
+                sym_bytes: 20
+            }) // 616 + 4 = 620 B = 31 * 20
+        );
+        assert_eq!(
             derive_sizing(988),
             Some(SizingParams {
                 k: 32,
@@ -961,15 +957,23 @@ mod tests {
                 sym_bytes: 32
             }) // 988 + 4 = 992 B = 31 * 32
         );
-
-        // Tier B: K = 96, 4-byte aligned symbol sizes over `encoded_len = bundle_len + 4`
         assert_eq!(
-            derive_sizing(989),
+            derive_sizing(1360),
+            Some(SizingParams {
+                k: 32,
+                sym_words: 11,
+                sym_bytes: 44
+            }) // 1360 + 4 = 1364 B = 31 * 44 (max Tier A)
+        );
+
+        // Tier B: K = 96, uniform 4-byte symbol steps over `encoded_len = bundle_len + 4`
+        assert_eq!(
+            derive_sizing(1361),
             Some(SizingParams {
                 k: 96,
-                sym_words: 3,
-                sym_bytes: 12
-            }) // (989 + 4 = 993 B) -> ceil(993 / 95) = 11 -> 12 B
+                sym_words: 4,
+                sym_bytes: 16
+            }) // (1361 + 4 = 1365 B) -> ceil(1365 / 95) = 15 -> 16 B
         );
         assert_eq!(
             derive_sizing(1516),
