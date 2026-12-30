@@ -583,9 +583,11 @@ impl DistillerWorkspace {
         let mut now_pile = initial_mask;
         let mut later_pile = PoolMask::empty();
         let mut priority_pile = PoolMask::empty();
+        let mut ge_aborted = false;
 
         for flush in 0..=MAX_STALL_FLUSHES {
-            let start_offset = (flush.wrapping_mul(17).wrapping_add(flush)) % pkt_count;
+
+        let start_offset = (flush.wrapping_mul(17).wrapping_add(flush)) % pkt_count;
 
             loop {
                 let mut progress = false;
@@ -726,6 +728,7 @@ impl DistillerWorkspace {
                         packets,
                         pkt_count,
                         &initial_mask,
+                        &mut ge_aborted,
                         k,
                         mask_words,
                         sym_words,
@@ -1006,12 +1009,17 @@ impl DistillerWorkspace {
         packets: &[RawPacket; MAX_POOL],
         pkt_count: usize,
         active_mask: &PoolMask,
+        ge_aborted: &mut bool,
         k: usize,
         mask_words: usize,
         sym_words: usize,
         full_data_blocks: usize,
         bundle_len: usize,
     ) -> bool {
+        if *ge_aborted {
+            return false;
+        }
+
         // Check whether `active_mask` isolates a single non-zero `tx_node_id` cohort
         let mut cohort_id = 0u64;
         let mut single_cohort = true;
@@ -1062,6 +1070,10 @@ impl DistillerWorkspace {
                     full_data_blocks,
                     bundle_len,
                 );
+            }
+            if self.ge_basis.inserted_mask.count_ones() >= full_data_blocks + 4 {
+                self.ge_basis.reset(0, 0);
+                *ge_aborted = true;
             }
             return false;
         }
