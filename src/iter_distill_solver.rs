@@ -696,6 +696,7 @@ impl DistillerWorkspace {
                     && self.assemble_and_validate(
                         packets,
                         pkt_count,
+                        &initial_mask,
                         k,
                         mask_words,
                         sym_words,
@@ -1201,6 +1202,7 @@ impl DistillerWorkspace {
         &self,
         packets: &[RawPacket; MAX_POOL],
         pkt_count: usize,
+        active_mask: &PoolMask,
         k: usize,
         mask_words: usize,
         sym_words: usize,
@@ -1213,7 +1215,33 @@ impl DistillerWorkspace {
         F: Fn(&[u8]) -> bool,
     {
         let mut block_deg = [0u16; MAX_K];
+        let mut active_pkt_count = 0usize;
+        let mut cohort_nid = 0u64;
+        let mut single_cohort = true;
+        let mut global_parity_idx = None;
+
         for p_idx in 0..pkt_count {
+            if !active_mask.test(p_idx) {
+                continue;
+            }
+            active_pkt_count += 1;
+
+            let nid = packets[p_idx].tx_node_id;
+            if nid == 0 {
+                single_cohort = false;
+            } else if cohort_nid == 0 {
+                cohort_nid = nid;
+            } else if nid != cohort_nid {
+                single_cohort = false;
+            }
+
+            if global_parity_idx.is_none()
+                && full_data_blocks >= 2
+                && packets[p_idx].coeff.covers_prefix(full_data_blocks)
+            {
+                global_parity_idx = Some(p_idx);
+            }
+
             let mut eff_coeff = packets[p_idx].coeff;
             for b in full_data_blocks..k {
                 eff_coeff.clear(b);
@@ -1231,6 +1259,9 @@ impl DistillerWorkspace {
                     }
                 }
             }
+        }
+        if cohort_nid == 0 {
+            single_cohort = false;
         }
 
         let mut order = [0usize; MAX_K];
@@ -1250,7 +1281,7 @@ impl DistillerWorkspace {
 
         let hub_block = if full_data_blocks > 0 { order[0] } else { 0 };
         let hub_cnt = self.table.counts[hub_block] as usize;
-        let min_required_eqs = pkt_count.saturating_sub(full_data_blocks).min(2);
+        let min_required_eqs = active_pkt_count.saturating_sub(full_data_blocks).min(2);
 
         for seed_slot in 0..hub_cnt {
             let mut assigned = [None::<u8>; MAX_K];
@@ -1263,6 +1294,7 @@ impl DistillerWorkspace {
             if self.branch_unassigned(
                 packets,
                 pkt_count,
+                active_mask,
                 &mut assigned,
                 &order,
                 full_data_blocks,
@@ -1271,6 +1303,8 @@ impl DistillerWorkspace {
                 sym_words,
                 bundle_len,
                 min_required_eqs,
+                single_cohort,
+                global_parity_idx,
                 out_buf,
                 &mut nodes,
                 verify_inner_crc,
@@ -1282,11 +1316,13 @@ impl DistillerWorkspace {
         false
     }
 
+
     #[allow(clippy::too_many_arguments)]
     fn branch_unassigned<F>(
         &self,
         packets: &[RawPacket; MAX_POOL],
         pkt_count: usize,
+        active_mask: &PoolMask,
         assigned: &mut [Option<u8>; MAX_K],
         order: &[usize; MAX_K],
         full_data_blocks: usize,
@@ -1295,6 +1331,8 @@ impl DistillerWorkspace {
         sym_words: usize,
         bundle_len: usize,
         min_required_eqs: usize,
+        single_cohort: bool,
+        global_parity_idx: Option<usize>,
         out_buf: &mut [u8],
         nodes: &mut usize,
         verify_inner_crc: &F,
@@ -1308,14 +1346,18 @@ impl DistillerWorkspace {
         }
         *nodes += 1;
 
-        // Unit propagation over multi-block packets in `packets[..pkt_count]`
+        // Unit propagation over multi-block packets in `active_mask`
         let mut changed = true;
         let mut satisfied_eqs = 0usize;
         while changed {
             changed = false;
             satisfied_eqs = 0;
             for p_idx in 0..pkt_count {
+                if !active_mask.test(p_idx) {
+                    continue;
+                }
                 let mut unassigned_b = None;
+
                 let mut unassigned_count = 0usize;
                 let mut expected = packets[p_idx].data;
                 let mut data_terms = 0usize;
@@ -1351,6 +1393,10 @@ impl DistillerWorkspace {
                 if unassigned_count == 0 {
                     if expected[..sym_words].iter().all(|&w| w == 0) {
                         satisfied_eqs += 1;
+                    } else {
+                        if single_cohort {
+                            return false;
+                        }
                     }
                 } else if unassigned_count == 1 {
                     let target = unassigned_b.unwrap();
@@ -1380,6 +1426,9 @@ impl DistillerWorkspace {
         let mut best_score = usize::MAX;
 
         for p_idx in 0..pkt_count {
+            if !active_mask.test(p_idx) {
+                continue;
+            }
             let mut u_cnt = 0usize;
             let mut assigned_data_cnt = 0usize;
             let mut first_u = None;
@@ -1432,6 +1481,10 @@ impl DistillerWorkspace {
                 slot_order[s] = s as u8;
                 let mut score = 0u16;
                 for p_idx in 0..pkt_count {
+                    if !active_mask.test(p_idx) || !packets[p_idx].coeff.test(b) {
+                        continue;
+                    }
+
                     if !packets[p_idx].coeff.test(b) {
                         continue;
                     }
@@ -1496,6 +1549,7 @@ impl DistillerWorkspace {
                 if self.branch_unassigned(
                     packets,
                     pkt_count,
+                    active_mask,
                     assigned,
                     order,
                     full_data_blocks,
@@ -1504,6 +1558,8 @@ impl DistillerWorkspace {
                     sym_words,
                     bundle_len,
                     min_required_eqs,
+                    single_cohort,
+                    global_parity_idx,
                     out_buf,
                     nodes,
                     verify_inner_crc,
@@ -1517,6 +1573,25 @@ impl DistillerWorkspace {
 
         if satisfied_eqs < min_required_eqs {
             return false;
+        }
+
+        // Verify global parity bookend (`pork == 0`) if present in the pool before byte unpacking
+        if let Some(gp_idx) = global_parity_idx {
+            let mut gp_acc = packets[gp_idx].data;
+            for mw in 0..mask_words {
+                let mut bits = packets[gp_idx].coeff.0[mw];
+                while bits != 0 {
+                    let b = (mw << 5) + (bits.trailing_zeros() as usize);
+                    bits &= bits - 1;
+                    if b < k {
+                        let s = assigned[b].unwrap() as usize;
+                        xor_words_in_place(&mut gp_acc, &self.table.slots[b][s], sym_words);
+                    }
+                }
+            }
+            if !gp_acc[..sym_words].iter().all(|&w| w == 0) {
+                return false;
+            }
         }
 
         // Unpack candidate message, verify deterministic padding, and run inner CRC-32 check
