@@ -150,7 +150,7 @@ impl BoundedTable {
                 let cnt = self.counts[b] as usize;
                 let mut write = 0usize;
                 for read in 0..cnt {
-                    if self.support[b][read] >= 2 {
+                    if self.support[b][read] >= 3 {
                         if write != read {
                             self.slots[b][write] = self.slots[b][read];
                             self.support[b][write] = self.support[b][read];
@@ -1279,8 +1279,11 @@ impl DistillerWorkspace {
                 }
             }
         }
-        if cohort_nid == 0 {
+        if cohort_nid == 0 || active_pkt_count >= full_data_blocks + 4 {
             single_cohort = false;
+        }
+        if !single_cohort {
+            global_parity_idx = None;
         }
 
         let mut order = [0usize; MAX_K];
@@ -2138,8 +2141,8 @@ mod tests {
         use crate::packet_header::{decode_wire_frame, derive_sizing, encode_wire_frame};
 
         let mut ws = DistillerWorkspace::default();
-        // Tier A: bundle_len = 120 B -> K = 32, sym_bytes = 4 (1 word), wire frame = 16 B
-        let bundle_len = 120;
+        // Tier A: bundle_len = 60 B -> K = 32, full_data_blocks = 16, sym_bytes = 4 (1 word), wire frame = 16 B
+        let bundle_len = 60;
         let sizing = derive_sizing(bundle_len).unwrap();
         assert_eq!(sizing.k, 32);
         assert_eq!(sizing.sym_words, 1);
@@ -2153,12 +2156,7 @@ mod tests {
         ];
         let mut msgs = [[0u8; 128]; 4];
         for idx in 0..4 {
-            for i in 0..bundle_len {
-                msgs[idx][i] = seeds[idx]
-                    .wrapping_mul(31)
-                    .wrapping_add((i as u8).wrapping_mul(17))
-                    ^ ((i >> 3) as u8);
-            }
+            make_bundle(seeds[idx], bundle_len, &mut msgs[idx]);
         }
 
         // Interleave 44 authentic wire frames per sender (32 systematic + 12 fountain coded = 176 pkts)
@@ -2168,8 +2166,13 @@ mod tests {
 
         let max_pork = (MAX_POOL / 4) as u16;
 
-        for pork in 0..max_pork {
+        let encoded_len = bundle_len + crate::packet_header::BUNDLE_CRC32_BYTES;
+        let full_data_blocks = (encoded_len + sizing.sym_bytes - 1) / sizing.sym_bytes;
+
+        for t in 0..max_pork {
             for m in 0..4 {
+                let pork =
+                    crate::packet_header::gen_pork(node_ids[m], m as u64, t, full_data_blocks);
                 let (frame_len, _) =
                     encode_wire_frame(node_ids[m], pork, 0, &msgs[m], bundle_len, &mut wire_buf)
                         .unwrap();
@@ -2181,7 +2184,6 @@ mod tests {
 
         let mut recovered = [[0u8; 128]; 4];
         let mut solved_count = 0;
-        let encoded_len = bundle_len + crate::packet_header::BUNDLE_CRC32_BYTES;
 
         while pool_len > 0 && solved_count < 4 {
             match ws.distill_step(

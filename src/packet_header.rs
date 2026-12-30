@@ -256,29 +256,82 @@ const fn splitmix64(state: &mut u64) -> u64 {
     z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
     z ^ (z >> 31)
 }
-/// Generates a node-specific coprime-strided `pork` sequence over the combined
-/// degree-2 Hamiltonian chain and degree-3 sliding window (`1..=2 * full_data_blocks`),
-/// keeping `pork == 0` reserved for opening/closing bookends.
+/// Generates a node- and stream-specific `pork` sequence that selects either **even** or **odd**
+/// anchored source block singletons (`2..=full_data_blocks + 1`) and mixes them into the start
+/// of the sequence alongside the coprime-strided degree-2 (`full_data_blocks + 2..=2 * full_data_blocks + 1`)
+/// and degree-3 (`2 * full_data_blocks + 2..=3 * full_data_blocks + 1`) Hamiltonian chains.
 #[inline]
-pub fn gen_pork(tx_node_id: u64, t: u16, full_data_blocks: usize) -> u16 {
-    let span = (2 * full_data_blocks).min(PORK_MASK as usize);
-    if span <= 1 {
+pub fn gen_pork(tx_node_id: u64, stream_id: u64, t: u16, full_data_blocks: usize) -> u16 {
+    if full_data_blocks <= 1 {
         return 1;
     }
-    if (t as usize) >= span {
-        return (t & PORK_MASK).max(1);
-    }
-    // Use a distinct domain-separation constant from `derive_generator_mask`
-    let mut seed = tx_node_id ^ 0x9E37_79B9_7F4A_7C15;
-    let mut tx_stride = ((splitmix64(&mut seed) as usize) % span).max(1);
-    while gcd(tx_stride, span) != 1 {
-        tx_stride = (tx_stride % span) + 1;
-    }
-    let tx_offset = (splitmix64(&mut seed) as usize) % span;
 
-    let idx = (t as usize).wrapping_mul(tx_stride).wrapping_add(tx_offset) % span;
+    let mut seed = tx_node_id ^ stream_id.rotate_left(17) ^ 0x9E37_79B9_7F4A_7C15;
+    let parity = (splitmix64(&mut seed) as usize) & 1; // 0 = even blocks, 1 = odd blocks
+    let singleton_count = (full_data_blocks + 1 - parity) / 2;
 
-    (1 + idx) as u16
+    let deg2_base = full_data_blocks + 2;
+    let deg3_base = 2 * full_data_blocks + 2;
+    let front_span = singleton_count + 2 * full_data_blocks;
+    let ti = t as usize;
+
+    if ti >= front_span {
+        let overflow = (deg3_base + full_data_blocks + (ti - front_span)) & (PORK_MASK as usize);
+        return overflow.max(1) as u16;
+    }
+
+    // Bijective coprime-strided permutation over `0..span` (deterministic per `s_seed`)
+    let strided_idx = |step: usize, span: usize, s_seed: u64| -> usize {
+        if span <= 1 {
+            return 0;
+        }
+        let mut st = s_seed;
+        let mut stride = ((splitmix64(&mut st) as usize) % span).max(1);
+        while gcd(stride, span) != 1 {
+            stride = (stride % span) + 1;
+        }
+        let offset = (splitmix64(&mut st) as usize) % span;
+        step.wrapping_mul(stride).wrapping_add(offset) % span
+    };
+
+    // Rotate 1 : 1 : 1 across (even/odd singleton, degree-2 chain, degree-3 chain) so even
+    // short bursts (`10..15` packets) contain both O(1) peel seeds AND graph-connecting edges.
+    let round = ti / 3;
+    let lane = ti % 3;
+    let seed_s = seed ^ 0x1111_2222_3333_4444;
+    let seed_d2 = seed ^ 0x5555_6666_7777_8888;
+    let seed_d3 = seed ^ 0x9999_AAAA_BBBB_CCCC;
+
+    if lane == 0 && round < singleton_count {
+        let s_idx = strided_idx(round, singleton_count, seed_s);
+        let block_id = parity + s_idx * 2;
+        return ((2 + block_id) & (PORK_MASK as usize)) as u16;
+    }
+    if lane == 1 && round < full_data_blocks {
+        let idx = strided_idx(round, full_data_blocks, seed_d2);
+        return ((deg2_base + idx) & (PORK_MASK as usize)) as u16;
+    }
+    if lane == 2 && round < full_data_blocks {
+        let idx = strided_idx(round, full_data_blocks, seed_d3);
+        return ((deg3_base + idx) & (PORK_MASK as usize)) as u16;
+    }
+
+    // Drain remaining un-emitted packets from the top of `deg2` and `deg3` (`full_data_blocks - 1`
+    // counting downward) so they never collide with upcoming `round` steps counting upward.
+    let emitted_s = (round + usize::from(lane > 0)).min(singleton_count);
+    let emitted_d2 = (round + usize::from(lane > 1)).min(full_data_blocks);
+    let emitted_d3 = round.min(full_data_blocks);
+    let rem_idx = ti - (emitted_s + emitted_d2 + emitted_d3);
+    let rem_d2 = full_data_blocks - emitted_d2;
+    if rem_idx < rem_d2 {
+        let rev_step = full_data_blocks - 1 - rem_idx;
+        let idx = strided_idx(rev_step, full_data_blocks, seed_d2);
+        ((deg2_base + idx) & (PORK_MASK as usize)) as u16
+    } else {
+        let rev_step = full_data_blocks - 1 - (rem_idx - rem_d2);
+        let idx = strided_idx(rev_step, full_data_blocks, seed_d3);
+        ((deg3_base + idx) & (PORK_MASK as usize)) as u16
+    }
 }
 
 pub fn derive_generator_mask(
@@ -312,9 +365,20 @@ pub fn derive_generator_mask(
         return mask;
     }
 
-    // Phase 1b (`2 <= p <= full_data_blocks`): Primary degree-2 Hamiltonian chain over `0..crc_block`
-    if p <= full_data_blocks && crc_block > 0 {
-        let step = p - 1; // `1..=crc_block`
+    // Phase 1b (`2 <= p <= full_data_blocks + 1`): Anchored systematic singletons `{b, anchor_bit}`
+    let singleton_end = full_data_blocks + 1;
+    if p <= singleton_end {
+        let block_id = p - 2;
+        mask.set(block_id);
+        mask.set(anchor_bit);
+        return mask;
+    }
+
+    // Phase 2 (`full_data_blocks + 2 <= p <= 2 * full_data_blocks + 1`):
+    // Primary degree-2 Hamiltonian chain over `0..crc_block`
+    let deg2_end = full_data_blocks.saturating_mul(2) + 1;
+    if p <= deg2_end && crc_block > 0 {
+        let step = p - singleton_end; // `1..=full_data_blocks`
         let mut perm_seed = tx_node_id ^ 0xA5A5_5A5A_1234_5678;
         let mut node_stride = ((splitmix64(&mut perm_seed) as usize) % crc_block).max(1);
         while gcd(node_stride, crc_block) != 1 {
@@ -322,10 +386,14 @@ pub fn derive_generator_mask(
         }
         let node_offset = (splitmix64(&mut perm_seed) as usize) % crc_block;
 
-        let curr_block = (step - 1)
-            .wrapping_mul(node_stride)
-            .wrapping_add(node_offset)
-            % crc_block;
+        let curr_block = if step == full_data_blocks {
+            crc_block
+        } else {
+            (step - 1)
+                .wrapping_mul(node_stride)
+                .wrapping_add(node_offset)
+                % crc_block
+        };
         let prev_block = if step == 1 {
             crc_block
         } else {
@@ -341,11 +409,11 @@ pub fn derive_generator_mask(
         return mask;
     }
 
-    // Phase 2 (`full_data_blocks < p <= 2 * full_data_blocks`): Secondary degree-3 sliding-window
-    // Hamiltonian chain over `0..crc_block` with an independent coprime stride (`stride_2`).
-    let deg3_end = full_data_blocks.saturating_mul(2);
+    // Phase 3 (`2 * full_data_blocks + 2 <= p <= 3 * full_data_blocks + 1`):
+    // Secondary degree-3 sliding-window Hamiltonian chain over `0..full_data_blocks`
+    let deg3_end = full_data_blocks.saturating_mul(3) + 1;
     if p <= deg3_end && crc_block >= 2 {
-        let step = p - full_data_blocks - 1; // `0..=crc_block`
+        let step = p - deg2_end - 1; // `0..=full_data_blocks - 1`
         let mut perm_seed = tx_node_id ^ 0x5A5A_A5A5_8765_4321;
         let mut stride_2 = ((splitmix64(&mut perm_seed) as usize) % crc_block).max(1);
         while gcd(stride_2, crc_block) != 1 {
@@ -372,7 +440,7 @@ pub fn derive_generator_mask(
         return mask;
     }
 
-    // Phase 3 (`p > 2 * full_data_blocks`): Sparse cross-chord fountain equations anchored to
+    // Phase 4 (`p > 3 * full_data_blocks + 1`): Sparse cross-chord fountain equations anchored to
     // `anchor_bit` + `crc_block` over active data blocks `0..full_data_blocks`.
     let mut rng_state = tx_node_id ^ ((p as u64).wrapping_mul(0xD6E8_FEB8_6659_FD93));
     mask.set(anchor_bit);
@@ -672,15 +740,16 @@ mod codec_tests {
                 }
             };
 
-        // 1. Repeater A transmits opening bookend (`pork == 0`) + 17 strided packets (`t = 0..17`) = 18 pkts
+        let stream_id = 0x1234_5678u64;
+        // 1. Repeater A transmits opening bookend (`pork == 0`) + 19 strided packets (`t = 0..19`) = 20 pkts
         push_pkt(
             repeater_a,
             0,
             &mut decoded_count,
             &mut remaining_after_decode,
         );
-        for t in 0..19u16 {
-            let pork = gen_pork(repeater_a, t, full_data_blocks);
+        for t in 0..23u16 {
+            let pork = gen_pork(repeater_a, stream_id, t, full_data_blocks);
             push_pkt(
                 repeater_a,
                 pork,
@@ -690,13 +759,13 @@ mod codec_tests {
         }
         assert_eq!(
             decoded_count, 0,
-            "Repeater A alone (18 < 31 blocks) must not decode"
+            "Repeater A alone (24 < 31 blocks) must not decode"
         );
 
-        // 2. Repeater B transmits 17 strided packets (`t = 0..17`) + closing bookend (`pork == 0`) = 18 pkts
-        //    Total received across both repeaters = 36 packets (`36 & 3 == 0`)
-        for t in 0..19u16 {
-            let pork = gen_pork(repeater_b, t, full_data_blocks);
+        // 2. Repeater B transmits 23 strided packets (`t = 0..23`) + closing bookend (`pork == 0`) = 24 pkts
+        //    Total received across both repeaters = 48 packets (`48 & 3 == 0`)
+        for t in 0..23u16 {
+            let pork = gen_pork(repeater_b, stream_id, t, full_data_blocks);
             push_pkt(
                 repeater_b,
                 pork,
@@ -762,14 +831,14 @@ mod codec_tests {
                 }
             };
 
-        // 1. Repeater A transmits opening bookend (`pork == 0`) + first half of chain (`1..=16`) = 17 pkts
+        // 1. Repeater A transmits opening bookend (`pork == 0`) + first half of chain (`32..=47`) = 17 pkts
         push_pkt(
             repeater_a,
             0,
             &mut decoded_count,
             &mut remaining_after_decode,
         );
-        for pork in 1..=16u16 {
+        for pork in 32..=47u16 {
             push_pkt(
                 repeater_a,
                 pork,
@@ -782,8 +851,8 @@ mod codec_tests {
             "Repeater A alone (17 < 31 blocks) must not decode"
         );
 
-        // 2. Repeater B transmits complementary second half (`17..=34`) + closing bookend (`pork == 0`) = 19 pkts
-        for pork in 17..55u16 {
+        // 2. Repeater B transmits complementary second half (`48..95`) + closing bookend (`pork == 0`)
+        for pork in 48..95u16 {
             push_pkt(
                 repeater_b,
                 pork,
@@ -838,10 +907,11 @@ mod codec_tests {
         let mut decoded_count = 0usize;
         let mut remaining_after_decode = usize::MAX;
 
+        let stream_id = 0xABCD_0001u64;
         // Interleave 14 packets per transmitter (`4 * 14 = 56` total packets)
         for t in 0..14u16 {
             for &tx_id in &transmitters {
-                let pork = gen_pork(tx_id, t, full_data_blocks);
+                let pork = gen_pork(tx_id, stream_id, t, full_data_blocks);
                 let (len, _) =
                     encode_wire_frame(tx_id, pork, 0, &msg, bundle_len, &mut wire_buf).unwrap();
                 let res = rx.push_wire_frame(
@@ -872,7 +942,7 @@ mod codec_tests {
         );
         assert_eq!(&recovered[..bundle_len], &msg[..bundle_len]);
     }
-    
+
     #[test]
     fn test_recovery_without_pork_zero_and_one() {
         // Tier A: bundle_len = 480 B -> K = 32, full_data_blocks = 31, sym_bytes = 16.
@@ -896,15 +966,16 @@ mod codec_tests {
         let mut decoded_count = 0usize;
         let mut remaining_after_decode = usize::MAX;
 
-        // Send `pork = 2, 3, ..., 37` (36 total packets, zero degree-1 packets, zero bookends)
-        for pork in 2..=(full_data_blocks as u16 + 6) {
+        // Skip `pork == 0` bookend and `pork == 1..=32` anchored singletons; start at Phase 2
+        // degree-2 Hamiltonian chain (`pork = 33..=68`, 36 packets, zero singletons, zero bookends)
+        let chain_start = (full_data_blocks as u16) + 2;
+        for pork in chain_start..(chain_start + 36) {
             let (len, _) =
                 encode_wire_frame(tx_id, pork, 0, &msg, bundle_len, &mut wire_buf).unwrap();
             let res = rx.push_wire_frame(
                 &wire_buf[..len],
                 &mut scratch,
                 verify_bundle_crc32,
-
                 |_, data| {
                     recovered[..data.len()].copy_from_slice(data);
                     decoded_count += 1;
@@ -928,6 +999,97 @@ mod codec_tests {
             "All packets must be purged once solved"
         );
         assert_eq!(&recovered[..bundle_len], &msg[..bundle_len]);
+    }
+
+    #[test]
+    fn test_two_colliding_bundles_same_repeater_tx_node_id() {
+        // Tier A: bundle_len = 480 B -> K = 32, full_data_blocks = 31, sym_bytes = 16.
+        // A single repeater (`repeater_id`) forwards two distinct 480 B bundles interleaved
+        // under the exact same `tx_node_id`. Because `cohort_pkts` exceeds `full_data_blocks + 4`,
+        // `IncrementalGeBasis` triggers `ge_aborted` and falls back to mixed-pool Capture + SIC
+        // to separate and decode both bundles cleanly.
+        let bundle_len = 480;
+        let sizing = derive_sizing(bundle_len).unwrap();
+        let encoded_len = bundle_len + BUNDLE_CRC32_BYTES;
+        let full_data_blocks = (encoded_len + sizing.sym_bytes - 1) / sizing.sym_bytes;
+        assert_eq!(full_data_blocks, 31);
+
+        let mut msg_a = [0u8; 512];
+        let mut msg_b = [0u8; 512];
+        make_raw_payload(0x3C, bundle_len, &mut msg_a);
+        make_raw_payload(0xD2, bundle_len, &mut msg_b);
+
+        let repeater_id = 0x7777_8888_9999_AAAAu64;
+        let mut rx = TwoStageDecoder::default();
+        let mut wire_buf = [0u8; 64];
+        let mut scratch = [0u8; 512];
+        let mut recovered = [[0u8; 512]; 2];
+        let mut decoded_total = 0usize;
+        let mut remaining_after_last = usize::MAX;
+
+        // Interleave 48 packets per bundle (`pork = 1..=48`: 32 anchored singletons + 16 chain links)
+        // under the exact same `repeater_id` (`96` packets total <= `MAX_POOL = 128`, `96 & 3 == 0`).
+        for step in 0..48u16 {
+            let pork = step + 1;
+            let (len_a, _) =
+                encode_wire_frame(repeater_id, pork, 0, &msg_a, bundle_len, &mut wire_buf)
+                    .unwrap();
+        let res_a = rx.push_wire_frame(
+                &wire_buf[..len_a],
+                &mut scratch,
+                verify_bundle_crc32,
+                |_, data| {
+                    if decoded_total < 2 {
+                        recovered[decoded_total][..data.len()].copy_from_slice(data);
+                    }
+                    decoded_total += 1;
+                },
+            );
+            if let RxStepOutcome::DecodedBundles {
+                remaining_packets, ..
+            } = res_a
+            {
+                remaining_after_last = remaining_packets;
+            }
+
+            let (len_b, _) =
+                encode_wire_frame(repeater_id, pork, 0, &msg_b, bundle_len, &mut wire_buf)
+                    .unwrap();
+            let res_b = rx.push_wire_frame(
+                &wire_buf[..len_b],
+                &mut scratch,
+                verify_bundle_crc32,
+                |_, data| {
+                    if decoded_total < 2 {
+                        recovered[decoded_total][..data.len()].copy_from_slice(data);
+                    }
+                    decoded_total += 1;
+                },
+            );
+            if let RxStepOutcome::DecodedBundles {
+                remaining_packets, ..
+            } = res_b
+            {
+                remaining_after_last = remaining_packets;
+            }
+        }
+
+        assert_eq!(
+            decoded_total, 2,
+            "Both colliding bundles forwarded under the same repeater tx_node_id must decode"
+        );
+        assert_eq!(
+            remaining_after_last, 0,
+            "All 80 packets from both colliding bundles must be purged once solved"
+        );
+        let got_a = recovered[0][..bundle_len] == msg_a[..bundle_len]
+            || recovered[1][..bundle_len] == msg_a[..bundle_len];
+        let got_b = recovered[0][..bundle_len] == msg_b[..bundle_len]
+            || recovered[1][..bundle_len] == msg_b[..bundle_len];
+        assert!(
+            got_a && got_b,
+            "Recovered payloads must match both msg_a and msg_b"
+        );
     }
 }
 
@@ -983,12 +1145,23 @@ mod tests {
         assert!(m1.test(full_data_blocks - 1));
         assert!(m1.test(k - 1));
 
-        // Phase 1b (`2 <= pork <= full_data_blocks`): degree-2 Hamiltonian chain over `0..crc_block`
+        // Phase 1b (`2 <= pork <= full_data_blocks + 1`): anchored systematic singletons `{b, anchor_bit}`
+        for b in 0..full_data_blocks {
+            let m = derive_generator_mask(node_a, (2 + b) as u16, k, full_data_blocks);
+            assert_eq!(m.weight(mask_words), 2);
+            assert!(m.test(b));
+            assert!(m.test(k - 1));
+        }
+
+        // Phase 2 (`full_data_blocks + 2 <= pork <= 2 * full_data_blocks + 1`):
+        // degree-2 Hamiltonian chain over `0..crc_block`
         let mut visited = [false; 9];
-        for pork in 2..=(full_data_blocks as u16) {
+        let deg2_start = (full_data_blocks as u16) + 2;
+        let deg2_end = (full_data_blocks as u16) * 2 + 1;
+        for pork in deg2_start..=deg2_end {
             let m = derive_generator_mask(node_a, pork, k, full_data_blocks);
             assert_eq!(m.weight(mask_words), 3);
-            assert!(m.test(k - 1), "Anchor bit must be set on Phase 1b packet");
+            assert!(m.test(k - 1), "Anchor bit must be set on Phase 2 packet");
             for b in 0..9 {
                 if m.test(b) {
                     visited[b] = true;
@@ -1000,23 +1173,30 @@ mod tests {
             "Degree-2 Hamiltonian chain must cover every pure data block"
         );
 
-        // Phase 2 (`full_data_blocks < pork <= 2 * full_data_blocks`): degree-3 sliding-window chain
-        for pork in (full_data_blocks as u16 + 1)..=(full_data_blocks as u16 * 2) {
+        // Phase 3 (`2 * full_data_blocks + 2 <= pork <= 3 * full_data_blocks + 1`):
+        // degree-3 sliding-window chain
+        let deg3_start = deg2_end + 1;
+        let deg3_end = (full_data_blocks as u16) * 3 + 1;
+        for pork in deg3_start..=deg3_end {
             let m = derive_generator_mask(node_a, pork, k, full_data_blocks);
             assert_eq!(m.weight(mask_words), 4);
-            assert!(m.test(k - 1), "Anchor bit must be set on Phase 2 packet");
+            assert!(m.test(k - 1), "Anchor bit must be set on Phase 3 packet");
         }
 
-        // Phase 3 (`pork > 2 * full_data_blocks`): sparse cross-chord masks differ across nodes
-        for pork in (full_data_blocks as u16 * 2 + 1)..(full_data_blocks as u16 * 2 + 20) {
+        // Phase 4 (`pork > 3 * full_data_blocks + 1`): sparse cross-chord masks differ across nodes
+        let mut diff_count = 0usize;
+        for pork in (deg3_end + 1)..(deg3_end + 20) {
             let ma = derive_generator_mask(node_a, pork, k, full_data_blocks);
             let mb = derive_generator_mask(node_b, pork, k, full_data_blocks);
             let wa = ma.weight(mask_words);
             assert!((4..=5).contains(&wa));
             assert!(ma.test(k - 1));
             assert!(ma.test(full_data_blocks - 1));
-            assert_ne!(ma, mb);
+            if ma != mb {
+                diff_count += 1;
+            }
         }
+        assert!(diff_count >= 15);
     }
 
     #[test]

@@ -481,11 +481,16 @@ impl TwoStageDecoder {
                         is_zero = false;
                     }
                 }
+                let same_sender = last_sender != 0 && bucket.packets[i].tx_node_id == last_sender;
+                if !is_zero && same_sender {
+                    // Duplicate `(tx_node_id, coeff)` with different payloads indicates a repeater
+                    // multiplexing multiple colliding bundles; bypass Stage 1 bit-flip mutation.
+                    return 0;
+                }
+
                 let mut m = PoolMask::empty();
                 m.set(i);
                 m.set(last);
-
-                let same_sender = last_sender != 0 && bucket.packets[i].tx_node_id == last_sender;
                 record_cycle(&m, &syn, is_zero, same_sender);
 
                 continue;
