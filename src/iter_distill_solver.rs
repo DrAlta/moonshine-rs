@@ -137,14 +137,32 @@ impl BoundedTable {
     /// cannot permanently block live streams (`flush_preserves_conservation`).
     fn evict_stalled_slots(
         &mut self,
-        k: usize,
-        sym_words: usize,
+        _k: usize,
+        _sym_words: usize,
         full_data_blocks: usize,
         flush: usize,
     ) {
         if flush % 4 == 3 {
-            // Every 4th flush, perform a full reset to escape any local trap
-            self.clear_and_seed(k, sym_words, full_data_blocks);
+            // Every 4th flush, clear uncorroborated slots (`support < 2`) while preserving
+            // degree-1 / corroborated anchors (`support >= 2`) so `Consumed` singletons are
+            // never lost across stall flushes (`flush_preserves_conservation`).
+            for b in 0..full_data_blocks {
+                let cnt = self.counts[b] as usize;
+                let mut write = 0usize;
+                for read in 0..cnt {
+                    if self.support[b][read] >= 2 {
+                        if write != read {
+                            self.slots[b][write] = self.slots[b][read];
+                            self.support[b][write] = self.support[b][read];
+                        }
+                        write += 1;
+                    }
+                }
+                for rem in write..cnt {
+                    self.support[b][rem] = 0;
+                }
+                self.counts[b] = write as u8;
+            }
             return;
         }
 
