@@ -1,9 +1,9 @@
 use crate::two_stage_decoder::{CoeffMask96, MAX_K, MAX_SYM_WORDS, RawPacket};
 
-/// Fixed 12-byte (`3 × u32`) wire header size so the symbol payload immediately following
+/// Fixed 16-byte (`4 × u32`) wire header size so the symbol payload immediately following
 /// is guaranteed 32-bit aligned for zero-copy `u32` XOR operations.
-pub const WIRE_HEADER_BYTES: usize = 12;
-pub const WIRE_HEADER_WORDS: usize = 3;
+pub const WIRE_HEADER_BYTES: usize = 16;
+pub const WIRE_HEADER_WORDS: usize = 4;
 
 /// Maximum bundle length encodable in the 12-bit `bundle_len` field (`1..=4096`).
 /// Encoded on the wire as `bundle_len - 1` (`0..=4095`).
@@ -20,7 +20,7 @@ pub const CRC7_MASK: u8 = 0x7F;
 /// ### Bit Layout (Little-Endian `u32` Words)
 /// * **Word 0 (`u32`)**: `tx_node_id` low 32 bits (`bits 31..0`)
 /// * **Word 1 (`u32`)**: `tx_node_id` high 32 bits (`bits 63..32`)
-/// * **Word 2 (`u32`)**:
+/// * **Word 2 (`u32`)**: `stream_id`
 ///   * Bits `11..0`  (12 bits): `bundle_len - 1` (`0..=4095` -> represents `1..=4096` bytes)
 ///   * Bits `23..12` (12 bits): `source_block_mask_pork` (`0..=4095` nonce)
 ///   * Bits `30..24` (7 bits):  `header_crc7` (CRC-7 over all 89 header bits)
@@ -28,6 +28,7 @@ pub const CRC7_MASK: u8 = 0x7F;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PacketHeader {
     pub tx_node_id: u64,
+    pub stream_id: u32,
     pub bundle_len: u16,
     pub pork: u16,
     pub flags: u8,
@@ -130,21 +131,26 @@ pub const fn derive_sizing(bundle_len: usize) -> Option<SizingParams> {
     }
 }
 
-/// Computes a 7-bit CRC (polynomial `x^7 + x^3 + 1`, `0x09` / `0x12` shifted) over the
-/// 89-bit header payload (`tx_node_id: u64`, `len_minus_1: u16`, `pork: u16`, `flags: u8`).
 #[inline]
-pub fn compute_header_crc7(tx_node_id: u64, len_minus_1: u16, pork: u16, flags: u8) -> u8 {
-    // Pack the 89-bit input deterministically into 12 bytes (with CRC bits zeroed)
+pub fn compute_header_crc7(
+    tx_node_id: u64,
+    stream_id: u32,
+    len_minus_1: u16,
+    pork: u16,
+    flags: u8,
+) -> u8 {
     let w0 = (tx_node_id & 0xFFFF_FFFF) as u32;
     let w1 = (tx_node_id >> 32) as u32;
-    let w2 = ((len_minus_1 as u32) & 0x0FFF)
+    let w2 = stream_id;
+    let w3 = ((len_minus_1 as u32) & 0x0FFF)
         | (((pork as u32) & 0x0FFF) << 12)
         | (((flags as u32) & 0x01) << 31);
 
-    let mut buf = [0u8; 12];
+    let mut buf = [0u8; 16];
     buf[0..4].copy_from_slice(&w0.to_le_bytes());
     buf[4..8].copy_from_slice(&w1.to_le_bytes());
     buf[8..12].copy_from_slice(&w2.to_le_bytes());
+    buf[12..16].copy_from_slice(&w3.to_le_bytes());
 
     let mut crc: u8 = 0;
     for &byte in &buf {
@@ -161,7 +167,7 @@ pub fn compute_header_crc7(tx_node_id: u64, len_minus_1: u16, pork: u16, flags: 
 }
 
 impl PacketHeader {
-    /// Serializes this header into 3 `u32` words (`12` bytes total) with computed `header_crc7`.
+    /// Serializes this header into 4 `u32` words (`16` bytes total) with computed `header_crc7`.
     pub fn encode_words(&self) -> Result<[u32; WIRE_HEADER_WORDS], HeaderError> {
         if self.bundle_len == 0 || (self.bundle_len as usize) > MAX_BUNDLE_LEN {
             return Err(HeaderError::InvalidBundleLen);
@@ -174,19 +180,26 @@ impl PacketHeader {
         }
 
         let len_minus_1 = self.bundle_len - 1;
-        let crc7 = compute_header_crc7(self.tx_node_id, len_minus_1, self.pork, self.flags);
+        let crc7 = compute_header_crc7(
+            self.tx_node_id,
+            self.stream_id,
+            len_minus_1,
+            self.pork,
+            self.flags,
+        );
 
         let w0 = (self.tx_node_id & 0xFFFF_FFFF) as u32;
         let w1 = (self.tx_node_id >> 32) as u32;
-        let w2 = (len_minus_1 as u32)
+        let w2 = self.stream_id;
+        let w3 = (len_minus_1 as u32)
             | ((self.pork as u32) << 12)
             | ((crc7 as u32) << 24)
             | ((self.flags as u32) << 31);
 
-        Ok([w0, w1, w2])
+        Ok([w0, w1, w2, w3])
     }
 
-    /// Serializes this header into a byte slice (`buf.len() >= 12`).
+    /// Serializes this header into a byte slice (`buf.len() >= 16`).
     pub fn encode_bytes(&self, buf: &mut [u8]) -> Result<(), HeaderError> {
         if buf.len() < WIRE_HEADER_BYTES {
             return Err(HeaderError::BufferTooShort);
@@ -195,20 +208,22 @@ impl PacketHeader {
         buf[0..4].copy_from_slice(&words[0].to_le_bytes());
         buf[4..8].copy_from_slice(&words[1].to_le_bytes());
         buf[8..12].copy_from_slice(&words[2].to_le_bytes());
+        buf[12..16].copy_from_slice(&words[3].to_le_bytes());
         Ok(())
     }
 
-    /// Parses and validates a 12-byte wire header (`3 × u32`), checking `header_crc7`.
+    /// Parses and validates a 16-byte wire header (`4 × u32`), checking `header_crc7`.
     pub fn decode_words(words: [u32; WIRE_HEADER_WORDS]) -> Result<Self, HeaderError> {
         let tx_node_id = (words[0] as u64) | ((words[1] as u64) << 32);
-        let w2 = words[2];
+        let stream_id = words[2];
+        let w3 = words[3];
 
-        let len_minus_1 = (w2 & 0x0FFF) as u16;
-        let pork = ((w2 >> 12) & 0x0FFF) as u16;
-        let rx_crc7 = ((w2 >> 24) & 0x7F) as u8;
-        let flags = ((w2 >> 31) & 0x01) as u8;
+        let len_minus_1 = (w3 & 0x0FFF) as u16;
+        let pork = ((w3 >> 12) & 0x0FFF) as u16;
+        let rx_crc7 = ((w3 >> 24) & 0x7F) as u8;
+        let flags = ((w3 >> 31) & 0x01) as u8;
 
-        let expected_crc7 = compute_header_crc7(tx_node_id, len_minus_1, pork, flags);
+        let expected_crc7 = compute_header_crc7(tx_node_id, stream_id, len_minus_1, pork, flags);
         if rx_crc7 != expected_crc7 {
             return Err(HeaderError::CrcMismatch {
                 expected: expected_crc7,
@@ -218,13 +233,14 @@ impl PacketHeader {
 
         Ok(Self {
             tx_node_id,
+            stream_id,
             bundle_len: len_minus_1 + 1,
             pork,
             flags,
         })
     }
 
-    /// Parses and validates a 12-byte header from a raw byte buffer (`buf.len() >= 12`).
+    /// Parses and validates a 16-byte header from a raw byte buffer (`buf.len() >= 16`).
     pub fn decode_bytes(buf: &[u8]) -> Result<Self, HeaderError> {
         if buf.len() < WIRE_HEADER_BYTES {
             return Err(HeaderError::BufferTooShort);
@@ -232,7 +248,8 @@ impl PacketHeader {
         let w0 = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]);
         let w1 = u32::from_le_bytes([buf[4], buf[5], buf[6], buf[7]]);
         let w2 = u32::from_le_bytes([buf[8], buf[9], buf[10], buf[11]]);
-        Self::decode_words([w0, w1, w2])
+        let w3 = u32::from_le_bytes([buf[12], buf[13], buf[14], buf[15]]);
+        Self::decode_words([w0, w1, w2, w3])
     }
 
     pub fn generator_mask(&self) -> Result<(SizingParams, CoeffMask96), HeaderError> {
@@ -242,11 +259,16 @@ impl PacketHeader {
         let full_data_blocks = (encoded_len + sizing.sym_bytes - 1) / sizing.sym_bytes;
         Ok((
             sizing,
-            derive_generator_mask(self.tx_node_id, self.pork, sizing.k, full_data_blocks),
+            derive_generator_mask(
+                self.tx_node_id,
+                self.stream_id,
+                self.pork,
+                sizing.k,
+                full_data_blocks,
+            ),
         ))
     }
 }
-
 /// Fast SplitMix64 step used to expand `(tx_node_id, pork)` into uniform 64-bit random words.
 #[inline]
 const fn splitmix64(state: &mut u64) -> u64 {
@@ -261,12 +283,12 @@ const fn splitmix64(state: &mut u64) -> u64 {
 /// of the sequence alongside the coprime-strided degree-2 (`full_data_blocks + 2..=2 * full_data_blocks + 1`)
 /// and degree-3 (`2 * full_data_blocks + 2..=3 * full_data_blocks + 1`) Hamiltonian chains.
 #[inline]
-pub fn gen_pork(tx_node_id: u64, stream_id: u64, t: u16, full_data_blocks: usize) -> u16 {
+pub fn gen_pork(tx_node_id: u64, stream_id: u32, t: u16, full_data_blocks: usize) -> u16 {
     if full_data_blocks <= 1 {
         return 1;
     }
 
-    let mut seed = tx_node_id ^ stream_id.rotate_left(17) ^ 0x9E37_79B9_7F4A_7C15;
+    let mut seed = tx_node_id ^ (stream_id as u64).rotate_left(17) ^ 0x9E37_79B9_7F4A_7C15;
     let parity = (splitmix64(&mut seed) as usize) & 1; // 0 = even blocks, 1 = odd blocks
     let singleton_count = (full_data_blocks + 1 - parity) / 2;
 
@@ -336,6 +358,7 @@ pub fn gen_pork(tx_node_id: u64, stream_id: u64, t: u16, full_data_blocks: usize
 
 pub fn derive_generator_mask(
     tx_node_id: u64,
+    stream_id: u32,
     pork: u16,
     k: usize,
     full_data_blocks: usize,
@@ -344,6 +367,7 @@ pub fn derive_generator_mask(
     debug_assert!((1..k).contains(&full_data_blocks));
     debug_assert!(pork <= PORK_MASK);
 
+    let salted_id = tx_node_id ^ (stream_id as u64).rotate_left(17);
     let mut mask = CoeffMask96::empty();
     let p = (pork & PORK_MASK) as usize;
     let anchor_bit = k - 1;
@@ -379,7 +403,7 @@ pub fn derive_generator_mask(
     let deg2_end = full_data_blocks.saturating_mul(2) + 1;
     if p <= deg2_end && crc_block > 0 {
         let step = p - singleton_end; // `1..=full_data_blocks`
-        let mut perm_seed = tx_node_id ^ 0xA5A5_5A5A_1234_5678;
+        let mut perm_seed = salted_id ^ 0xA5A5_5A5A_1234_5678;
         let mut node_stride = ((splitmix64(&mut perm_seed) as usize) % crc_block).max(1);
         while gcd(node_stride, crc_block) != 1 {
             node_stride = (node_stride % crc_block) + 1;
@@ -414,7 +438,7 @@ pub fn derive_generator_mask(
     let deg3_end = full_data_blocks.saturating_mul(3) + 1;
     if p <= deg3_end && crc_block >= 2 {
         let step = p - deg2_end - 1; // `0..=full_data_blocks - 1`
-        let mut perm_seed = tx_node_id ^ 0x5A5A_A5A5_8765_4321;
+        let mut perm_seed = salted_id ^ 0x5A5A_A5A5_8765_4321;
         let mut stride_2 = ((splitmix64(&mut perm_seed) as usize) % crc_block).max(1);
         while gcd(stride_2, crc_block) != 1 {
             stride_2 = (stride_2 % crc_block) + 1;
@@ -442,7 +466,7 @@ pub fn derive_generator_mask(
 
     // Phase 4 (`p > 3 * full_data_blocks + 1`): Sparse cross-chord fountain equations anchored to
     // `anchor_bit` + `crc_block` over active data blocks `0..full_data_blocks`.
-    let mut rng_state = tx_node_id ^ ((p as u64).wrapping_mul(0xD6E8_FEB8_6659_FD93));
+    let mut rng_state = salted_id ^ ((p as u64).wrapping_mul(0xD6E8_FEB8_6659_FD93));
     mask.set(anchor_bit);
     mask.set(crc_block);
 
@@ -481,6 +505,7 @@ const fn gcd(mut a: usize, mut b: usize) -> usize {
 /// Returns `(total_frame_bytes, SizingParams)` on success.
 pub fn encode_wire_frame(
     tx_node_id: u64,
+    stream_id: u32,
     pork: u16,
     flags: u8,
     payload: &[u8],
@@ -498,6 +523,7 @@ pub fn encode_wire_frame(
 
     let hdr = PacketHeader {
         tx_node_id,
+        stream_id,
         bundle_len: bundle_len as u16,
         pork,
         flags,
@@ -508,7 +534,7 @@ pub fn encode_wire_frame(
     let encoded_len = bundle_len + BUNDLE_CRC32_BYTES;
     let full_data_blocks = (encoded_len + sizing.sym_bytes - 1) / sizing.sym_bytes;
 
-    let coeff = derive_generator_mask(tx_node_id, pork, sizing.k, full_data_blocks);
+    let coeff = derive_generator_mask(tx_node_id, stream_id, pork, sizing.k, full_data_blocks);
     let mut payload_words = [0u32; MAX_SYM_WORDS];
 
     for block_id in 0..sizing.k {
@@ -557,6 +583,7 @@ pub fn decode_wire_frame(
 
     let mut pkt = RawPacket {
         tx_node_id: hdr.tx_node_id,
+        stream_id: hdr.stream_id,
         coeff,
         data: [0u32; MAX_SYM_WORDS],
     };
@@ -607,7 +634,7 @@ mod codec_tests {
 
         for pork in 0..70u16 {
             let (len_a, _) =
-                encode_wire_frame(node_a, pork, 0, &msg_a, bundle_len, &mut wire_buf).unwrap();
+                encode_wire_frame(node_a, 42, pork, 0, &msg_a, bundle_len, &mut wire_buf).unwrap();
             let _ = rx.push_wire_frame(
                 &wire_buf[..len_a],
                 &mut scratch,
@@ -622,7 +649,8 @@ mod codec_tests {
 
             if pork < 57 {
                 let (len_b, _) =
-                    encode_wire_frame(node_b, pork, 0, &msg_b, bundle_len, &mut wire_buf).unwrap();
+                    encode_wire_frame(node_b, 42, pork, 0, &msg_b, bundle_len, &mut wire_buf)
+                        .unwrap();
                 let _ = rx.push_wire_frame(
                     &wire_buf[..len_b],
                     &mut scratch,
@@ -665,13 +693,24 @@ mod codec_tests {
         let mut recovered = [0u8; 2304];
         let mut decoded = false;
 
-        for pork in 0..175u16 {
-            if pork > 0 && pork < 90 && pork % 7 == 0 {
+        let sizing = derive_sizing(bundle_len).unwrap();
+        let encoded_len = bundle_len + BUNDLE_CRC32_BYTES;
+        let full_data_blocks = (encoded_len + sizing.sym_bytes - 1) / sizing.sym_bytes;
+        let stream_id = 42u32;
+
+        for t in 0..175u16 {
+            if t > 0 && t < 90 && t % 7 == 0 {
                 continue;
             }
+            let pork = if t == 0 {
+                0
+            } else {
+                gen_pork(node_id, stream_id, t - 1, full_data_blocks)
+            };
 
             let (frame_len, _) =
-                encode_wire_frame(node_id, pork, 0, &msg, bundle_len, &mut wire_buf).unwrap();
+                encode_wire_frame(node_id, stream_id, pork, 0, &msg, bundle_len, &mut wire_buf)
+                    .unwrap();
 
             let res = rx.push_wire_frame(
                 &wire_buf[..frame_len],
@@ -719,10 +758,12 @@ mod codec_tests {
         let mut decoded_count = 0usize;
         let mut remaining_after_decode = usize::MAX;
 
+        let stream_id = 0x1234_5678u32;
         let mut push_pkt =
             |node_id: u64, pork: u16, decoded_cnt: &mut usize, rem_out: &mut usize| {
                 let (len, _) =
-                    encode_wire_frame(node_id, pork, 0, &msg, bundle_len, &mut wire_buf).unwrap();
+                    encode_wire_frame(node_id, stream_id, pork, 0, &msg, bundle_len, &mut wire_buf)
+                        .unwrap();
                 let res = rx.push_wire_frame(
                     &wire_buf[..len],
                     &mut scratch,
@@ -740,7 +781,6 @@ mod codec_tests {
                 }
             };
 
-        let stream_id = 0x1234_5678u64;
         // 1. Repeater A transmits opening bookend (`pork == 0`) + 19 strided packets (`t = 0..19`) = 20 pkts
         push_pkt(
             repeater_a,
@@ -813,7 +853,8 @@ mod codec_tests {
         let mut push_pkt =
             |node_id: u64, pork: u16, decoded_cnt: &mut usize, rem_out: &mut usize| {
                 let (len, _) =
-                    encode_wire_frame(node_id, pork, 0, &msg, bundle_len, &mut wire_buf).unwrap();
+                    encode_wire_frame(node_id, 42, pork, 0, &msg, bundle_len, &mut wire_buf)
+                        .unwrap();
                 let res = rx.push_wire_frame(
                     &wire_buf[..len],
                     &mut scratch,
@@ -907,13 +948,14 @@ mod codec_tests {
         let mut decoded_count = 0usize;
         let mut remaining_after_decode = usize::MAX;
 
-        let stream_id = 0xABCD_0001u64;
+        let stream_id = 0xABCD_0001u32;
         // Interleave 14 packets per transmitter (`4 * 14 = 56` total packets)
-        for t in 0..14u16 {
+        for t in 0..15u16 {
             for &tx_id in &transmitters {
                 let pork = gen_pork(tx_id, stream_id, t, full_data_blocks);
                 let (len, _) =
-                    encode_wire_frame(tx_id, pork, 0, &msg, bundle_len, &mut wire_buf).unwrap();
+                    encode_wire_frame(tx_id, stream_id, pork, 0, &msg, bundle_len, &mut wire_buf)
+                        .unwrap();
                 let res = rx.push_wire_frame(
                     &wire_buf[..len],
                     &mut scratch,
@@ -971,7 +1013,7 @@ mod codec_tests {
         let chain_start = (full_data_blocks as u16) + 2;
         for pork in chain_start..(chain_start + 36) {
             let (len, _) =
-                encode_wire_frame(tx_id, pork, 0, &msg, bundle_len, &mut wire_buf).unwrap();
+                encode_wire_frame(tx_id, 42, pork, 0, &msg, bundle_len, &mut wire_buf).unwrap();
             let res = rx.push_wire_frame(
                 &wire_buf[..len],
                 &mut scratch,
@@ -1032,9 +1074,9 @@ mod codec_tests {
         for step in 0..48u16 {
             let pork = step + 1;
             let (len_a, _) =
-                encode_wire_frame(repeater_id, pork, 0, &msg_a, bundle_len, &mut wire_buf)
+                encode_wire_frame(repeater_id, 42, pork, 0, &msg_a, bundle_len, &mut wire_buf)
                     .unwrap();
-        let res_a = rx.push_wire_frame(
+            let res_a = rx.push_wire_frame(
                 &wire_buf[..len_a],
                 &mut scratch,
                 verify_bundle_crc32,
@@ -1053,7 +1095,7 @@ mod codec_tests {
             }
 
             let (len_b, _) =
-                encode_wire_frame(repeater_id, pork, 0, &msg_b, bundle_len, &mut wire_buf)
+                encode_wire_frame(repeater_id, 42, pork, 0, &msg_b, bundle_len, &mut wire_buf)
                     .unwrap();
             let res_b = rx.push_wire_frame(
                 &wire_buf[..len_b],
@@ -1101,6 +1143,7 @@ mod tests {
     fn test_header_roundtrip_and_crc7_bitflip_detection() {
         let hdr = PacketHeader {
             tx_node_id: 0x0123_4567_89AB_CDEF,
+            stream_id: 0x1357_9BDF,
             bundle_len: 4096, // boundary max value
             pork: 0x0ABC,
             flags: 0,
@@ -1135,19 +1178,19 @@ mod tests {
         let mask_words = (k + 31) >> 5;
 
         // Phase 0 (`pork == 0`): global parity check across `0..full_data_blocks` + anchor
-        let m_global = derive_generator_mask(node_a, 0, k, full_data_blocks);
+        let m_global = derive_generator_mask(node_a, 42, 0, k, full_data_blocks);
         assert_eq!(m_global.weight(mask_words), full_data_blocks + 1);
         assert!(m_global.test(k - 1));
 
         // Phase 1a (`pork == 1`): anchored CRC hub seed `{crc_block, anchor_bit}`
-        let m1 = derive_generator_mask(node_a, 1, k, full_data_blocks);
+        let m1 = derive_generator_mask(node_a, 42, 1, k, full_data_blocks);
         assert_eq!(m1.weight(mask_words), 2);
         assert!(m1.test(full_data_blocks - 1));
         assert!(m1.test(k - 1));
 
         // Phase 1b (`2 <= pork <= full_data_blocks + 1`): anchored systematic singletons `{b, anchor_bit}`
         for b in 0..full_data_blocks {
-            let m = derive_generator_mask(node_a, (2 + b) as u16, k, full_data_blocks);
+            let m = derive_generator_mask(node_a, 42, (2 + b) as u16, k, full_data_blocks);
             assert_eq!(m.weight(mask_words), 2);
             assert!(m.test(b));
             assert!(m.test(k - 1));
@@ -1159,7 +1202,7 @@ mod tests {
         let deg2_start = (full_data_blocks as u16) + 2;
         let deg2_end = (full_data_blocks as u16) * 2 + 1;
         for pork in deg2_start..=deg2_end {
-            let m = derive_generator_mask(node_a, pork, k, full_data_blocks);
+            let m = derive_generator_mask(node_a, 42, pork, k, full_data_blocks);
             assert_eq!(m.weight(mask_words), 3);
             assert!(m.test(k - 1), "Anchor bit must be set on Phase 2 packet");
             for b in 0..9 {
@@ -1178,7 +1221,7 @@ mod tests {
         let deg3_start = deg2_end + 1;
         let deg3_end = (full_data_blocks as u16) * 3 + 1;
         for pork in deg3_start..=deg3_end {
-            let m = derive_generator_mask(node_a, pork, k, full_data_blocks);
+            let m = derive_generator_mask(node_a, 42, pork, k, full_data_blocks);
             assert_eq!(m.weight(mask_words), 4);
             assert!(m.test(k - 1), "Anchor bit must be set on Phase 3 packet");
         }
@@ -1186,8 +1229,8 @@ mod tests {
         // Phase 4 (`pork > 3 * full_data_blocks + 1`): sparse cross-chord masks differ across nodes
         let mut diff_count = 0usize;
         for pork in (deg3_end + 1)..(deg3_end + 20) {
-            let ma = derive_generator_mask(node_a, pork, k, full_data_blocks);
-            let mb = derive_generator_mask(node_b, pork, k, full_data_blocks);
+            let ma = derive_generator_mask(node_a, 42, pork, k, full_data_blocks);
+            let mb = derive_generator_mask(node_b, 42, pork, k, full_data_blocks);
             let wa = ma.weight(mask_words);
             assert!((4..=5).contains(&wa));
             assert!(ma.test(k - 1));

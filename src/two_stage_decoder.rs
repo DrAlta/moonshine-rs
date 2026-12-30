@@ -29,6 +29,7 @@ pub const MAX_BUCKETS: usize = 8;
 #[derive(Clone, Copy)]
 pub struct RawPacket {
     pub tx_node_id: u64,
+    pub stream_id: u32,
     pub coeff: CoeffMask96,
     pub data: [u32; MAX_SYM_WORDS],
 }
@@ -37,6 +38,7 @@ impl Default for RawPacket {
     fn default() -> Self {
         Self {
             tx_node_id: 0,
+            stream_id: 0,
             coeff: CoeffMask96::empty(),
             data: [0; MAX_SYM_WORDS],
         }
@@ -787,7 +789,8 @@ mod tests {
 
         for pork in 0..10u16 {
             let (len, _) =
-                encode_wire_frame(dead_node, pork, 0, &dead_msg, bundle_len, &mut wire).unwrap();
+                encode_wire_frame(dead_node, 42, pork, 0, &dead_msg, bundle_len, &mut wire)
+                    .unwrap();
             let res =
                 rx.push_wire_frame(&wire[..len], &mut scratch, verify_bundle_crc32, |_, _| {
                     panic!("Dead partial burst must not decode");
@@ -815,6 +818,7 @@ mod tests {
             for pork in 0..64u16 {
                 let (len, _) = encode_wire_frame(
                     live_node,
+                    42,
                     pork,
                     0,
                     &expected_msgs[msg_idx],
@@ -884,7 +888,7 @@ mod tests {
         let mut corrupted_pork = None;
         for pork in 18..(32u16 + 18) {
             let (len, _) =
-                encode_wire_frame(node_id, pork, 0, &msg, bundle_len, &mut wire).unwrap();
+                encode_wire_frame(node_id, 42, pork, 0, &msg, bundle_len, &mut wire).unwrap();
             let (_, _, pkt) = crate::packet_header::decode_wire_frame(&wire[..len]).unwrap();
             if pork >= 1 && corrupted_pork.is_none() && pkt.coeff.intersects_prefix(17) {
                 wire[WIRE_HEADER_BYTES + 1] ^= 0xA5; // inject multi-bit RF flip inside payload byte 1
@@ -906,7 +910,7 @@ mod tests {
         // to close >= 2 GF(2) triangle cycles over the corrupted block and trigger Stage 1 repair.
         for pork in 32..96u16 {
             let (len, _) =
-                encode_wire_frame(node_id, pork, 0, &msg, bundle_len, &mut wire).unwrap();
+                encode_wire_frame(node_id, 42, pork, 0, &msg, bundle_len, &mut wire).unwrap();
             let res = rx.push_wire_frame(
                 &wire[..len],
                 &mut scratch,

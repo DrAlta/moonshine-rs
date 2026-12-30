@@ -1748,6 +1748,7 @@ mod tests {
         let sym_bytes = sym_words * 4;
         let mut pkt = RawPacket {
             tx_node_id: 0,
+            stream_id: 0,
             coeff,
             data: [0u32; MAX_SYM_WORDS],
         };
@@ -2172,10 +2173,17 @@ mod tests {
         for t in 0..max_pork {
             for m in 0..4 {
                 let pork =
-                    crate::packet_header::gen_pork(node_ids[m], m as u64, t, full_data_blocks);
-                let (frame_len, _) =
-                    encode_wire_frame(node_ids[m], pork, 0, &msgs[m], bundle_len, &mut wire_buf)
-                        .unwrap();
+                    crate::packet_header::gen_pork(node_ids[m], m as u32, t, full_data_blocks);
+                let (frame_len, _) = encode_wire_frame(
+                    node_ids[m],
+                    m as u32,
+                    pork,
+                    0,
+                    &msgs[m],
+                    bundle_len,
+                    &mut wire_buf,
+                )
+                .unwrap();
                 let (_, _, pkt) = decode_wire_frame(&wire_buf[..frame_len]).unwrap();
                 pool[pool_len] = pkt;
                 pool_len += 1;
