@@ -872,6 +872,63 @@ mod codec_tests {
         );
         assert_eq!(&recovered[..bundle_len], &msg[..bundle_len]);
     }
+    
+    #[test]
+    fn test_recovery_without_pork_zero_and_one() {
+        // Tier A: bundle_len = 480 B -> K = 32, full_data_blocks = 31, sym_bytes = 16.
+        // Skips `pork == 0` (global parity bookend) and `pork == 1` (CRC hub seed),
+        // starting at `pork == 2` so every packet has effective degree >= 2 after stripping
+        // `anchor_bit`. Verifies that `IncrementalGeBasis` solves full rank without a degree-1 seed.
+        let bundle_len = 480;
+        let sizing = derive_sizing(bundle_len).unwrap();
+        let encoded_len = bundle_len + BUNDLE_CRC32_BYTES;
+        let full_data_blocks = (encoded_len + sizing.sym_bytes - 1) / sizing.sym_bytes;
+        assert_eq!(full_data_blocks, 31);
+
+        let mut msg = [0u8; 512];
+        make_raw_payload(0x7E, bundle_len, &mut msg);
+
+        let tx_id = 0x9999_BBBB_4321_8765u64;
+        let mut rx = TwoStageDecoder::default();
+        let mut wire_buf = [0u8; 64];
+        let mut scratch = [0u8; 512];
+        let mut recovered = [0u8; 512];
+        let mut decoded_count = 0usize;
+        let mut remaining_after_decode = usize::MAX;
+
+        // Send `pork = 2, 3, ..., 37` (36 total packets, zero degree-1 packets, zero bookends)
+        for pork in 2..=(full_data_blocks as u16 + 6) {
+            let (len, _) =
+                encode_wire_frame(tx_id, pork, 0, &msg, bundle_len, &mut wire_buf).unwrap();
+            let res = rx.push_wire_frame(
+                &wire_buf[..len],
+                &mut scratch,
+                verify_bundle_crc32,
+
+                |_, data| {
+                    recovered[..data.len()].copy_from_slice(data);
+                    decoded_count += 1;
+                },
+            );
+            if let RxStepOutcome::DecodedBundles {
+                remaining_packets, ..
+            } = res
+            {
+                remaining_after_decode = remaining_packets;
+                break;
+            }
+        }
+
+        assert_eq!(
+            decoded_count, 1,
+            "Bundle must decode via incremental GE even when pork=0 and pork=1 are lost"
+        );
+        assert_eq!(
+            remaining_after_decode, 0,
+            "All packets must be purged once solved"
+        );
+        assert_eq!(&recovered[..bundle_len], &msg[..bundle_len]);
+    }
 }
 
 #[cfg(test)]
