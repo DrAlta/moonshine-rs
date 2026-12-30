@@ -283,7 +283,7 @@ const fn splitmix64(state: &mut u64) -> u64 {
 /// of the sequence alongside the coprime-strided degree-2 (`full_data_blocks + 2..=2 * full_data_blocks + 1`)
 /// and degree-3 (`2 * full_data_blocks + 2..=3 * full_data_blocks + 1`) Hamiltonian chains.
 #[inline]
-pub fn gen_pork(tx_node_id: u64, stream_id: u32, t: u16, full_data_blocks: usize) -> u16 {
+pub fn gen_long_pork_seq(tx_node_id: u64, stream_id: u32, t: u16, full_data_blocks: usize) -> u16 {
     if full_data_blocks <= 1 {
         return 1;
     }
@@ -399,7 +399,7 @@ pub fn derive_generator_mask(
     }
 
     // Phase 2 (`full_data_blocks + 2 <= p <= 2 * full_data_blocks + 1`):
-    // Primary degree-2 Hamiltonian chain over `0..crc_block`
+    // Primary degree-2 Hamiltonian cycle over `0..=crc_block`
     let deg2_end = full_data_blocks.saturating_mul(2) + 1;
     if p <= deg2_end && crc_block > 0 {
         let step = p - singleton_end; // `1..=full_data_blocks`
@@ -434,10 +434,10 @@ pub fn derive_generator_mask(
     }
 
     // Phase 3 (`2 * full_data_blocks + 2 <= p <= 3 * full_data_blocks + 1`):
-    // Secondary degree-3 sliding-window Hamiltonian chain over `0..full_data_blocks`
+    // One full lap (`lap = 0`) of the degree-3 sliding-window Hamiltonian chain over `0..full_data_blocks`.
     let deg3_end = full_data_blocks.saturating_mul(3) + 1;
     if p <= deg3_end && crc_block >= 2 {
-        let step = p - deg2_end - 1; // `0..=full_data_blocks - 1`
+        let rem = p - deg2_end - 1; // `0..=full_data_blocks - 1`
         let mut perm_seed = salted_id ^ 0x5A5A_A5A5_8765_4321;
         let mut stride_2 = ((splitmix64(&mut perm_seed) as usize) % crc_block).max(1);
         while gcd(stride_2, crc_block) != 1 {
@@ -453,9 +453,11 @@ pub fn derive_generator_mask(
             }
         };
 
-        let b0 = perm_at(step % full_data_blocks);
-        let b1 = perm_at((step + 1) % full_data_blocks);
-        let b2 = perm_at((step + 2) % full_data_blocks);
+        let i1 = if rem + 1 == full_data_blocks { 0 } else { rem + 1 };
+        let i2 = if i1 + 1 == full_data_blocks { 0 } else { i1 + 1 };
+        let b0 = perm_at(rem);
+        let b1 = perm_at(i1);
+        let b2 = perm_at(i2);
 
         mask.set(b0);
         mask.set(b1);
@@ -464,26 +466,84 @@ pub fn derive_generator_mask(
         return mask;
     }
 
-    // Phase 4 (`p > 3 * full_data_blocks + 1`): Sparse cross-chord fountain equations anchored to
-    // `anchor_bit` + `crc_block` over active data blocks `0..full_data_blocks`.
-    let mut rng_state = salted_id ^ ((p as u64).wrapping_mul(0xD6E8_FEB8_6659_FD93));
-    mask.set(anchor_bit);
-    mask.set(crc_block);
-
-    let r_deg = (splitmix64(&mut rng_state) & 0xFF) as u8;
-    let total_deg = if r_deg < 170 {
-        4 // ~66%: anchor + crc_block + 2 data blocks
+    // Phase 4 (`p >= 3 * full_data_blocks + 2`): Infinite alternating degree-2 and degree-3
+    // multi-lap Hamiltonian chains (`lap >= 1` so `lap = 0` is never duplicated).
+    let tail_idx = p - deg3_end - 1; // `0..` unbounded
+    let (lap, rem) = if tail_idx < full_data_blocks {
+        (1usize, tail_idx)
     } else {
-        5 // ~34%: anchor + crc_block + 3 data blocks
-    }
-    .min(full_data_blocks + 1);
+        let l = tail_idx / full_data_blocks;
+        (l + 1, tail_idx - l * full_data_blocks)
+    };
 
-    let mask_words = (k + 31) >> 5;
-    while mask.weight(mask_words) < total_deg {
-        let bit = (splitmix64(&mut rng_state) as usize) % full_data_blocks;
-        mask.set(bit);
+    if (tail_idx & 1) == 0 && crc_block > 0 {
+        let local_step = rem + 1; // `1..=full_data_blocks`
+        let mut perm_seed =
+            salted_id ^ (lap as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0x3C6E_F372_FE94_F82A;
+        let mut stride = ((splitmix64(&mut perm_seed) as usize) % crc_block).max(1);
+        while gcd(stride, crc_block) != 1 {
+            stride = (stride % crc_block) + 1;
+        }
+        let offset = (splitmix64(&mut perm_seed) as usize) % crc_block;
+
+        let curr_block = if local_step == full_data_blocks {
+            crc_block
+        } else {
+            (local_step - 1)
+                .wrapping_mul(stride)
+                .wrapping_add(offset)
+                % crc_block
+        };
+        let prev_block = if local_step == 1 {
+            crc_block
+        } else {
+            (local_step - 2)
+                .wrapping_mul(stride)
+                .wrapping_add(offset)
+                % crc_block
+        };
+
+        mask.set(prev_block);
+        mask.set(curr_block);
+        mask.set(anchor_bit);
+        return mask;
     }
 
+    if crc_block >= 2 {
+        let mut perm_seed =
+            salted_id ^ (lap as u64).wrapping_mul(0xD6E8_FEB8_6659_FD93) ^ 0x5A5A_A5A5_8765_4321;
+        let mut stride_2 = ((splitmix64(&mut perm_seed) as usize) % crc_block).max(1);
+        while gcd(stride_2, crc_block) != 1 {
+            stride_2 = (stride_2 % crc_block) + 1;
+        }
+        let offset_2 = (splitmix64(&mut perm_seed) as usize) % crc_block;
+
+        let perm_at = |idx: usize| -> usize {
+            if idx == 0 {
+                crc_block
+            } else {
+                (idx - 1).wrapping_mul(stride_2).wrapping_add(offset_2) % crc_block
+            }
+        };
+
+        let i1 = if rem + 1 == full_data_blocks { 0 } else { rem + 1 };
+        let i2 = if i1 + 1 == full_data_blocks { 0 } else { i1 + 1 };
+        let b0 = perm_at(rem);
+        let b1 = perm_at(i1);
+        let b2 = perm_at(i2);
+
+        mask.set(b0);
+        mask.set(b1);
+        mask.set(b2);
+        mask.set(anchor_bit);
+        return mask;
+    }
+
+    // Fallback for tiny bundles (`full_data_blocks <= 2` where `crc_block < 2`)
+    for b in 0..full_data_blocks {
+        mask.set(b);
+    }
+    mask.set(anchor_bit);
     mask
 }
 
@@ -705,7 +765,7 @@ mod codec_tests {
             let pork = if t == 0 {
                 0
             } else {
-                gen_pork(node_id, stream_id, t - 1, full_data_blocks)
+                gen_long_pork_seq(node_id, stream_id, t - 1, full_data_blocks)
             };
 
             let (frame_len, _) =
@@ -789,7 +849,7 @@ mod codec_tests {
             &mut remaining_after_decode,
         );
         for t in 0..23u16 {
-            let pork = gen_pork(repeater_a, stream_id, t, full_data_blocks);
+            let pork = gen_long_pork_seq(repeater_a, stream_id, t, full_data_blocks);
             push_pkt(
                 repeater_a,
                 pork,
@@ -805,7 +865,7 @@ mod codec_tests {
         // 2. Repeater B transmits 23 strided packets (`t = 0..23`) + closing bookend (`pork == 0`) = 24 pkts
         //    Total received across both repeaters = 48 packets (`48 & 3 == 0`)
         for t in 0..23u16 {
-            let pork = gen_pork(repeater_b, stream_id, t, full_data_blocks);
+            let pork = gen_long_pork_seq(repeater_b, stream_id, t, full_data_blocks);
             push_pkt(
                 repeater_b,
                 pork,
@@ -952,7 +1012,7 @@ mod codec_tests {
         // Interleave 14 packets per transmitter (`4 * 14 = 56` total packets)
         for t in 0..15u16 {
             for &tx_id in &transmitters {
-                let pork = gen_pork(tx_id, stream_id, t, full_data_blocks);
+                let pork = gen_long_pork_seq(tx_id, stream_id, t, full_data_blocks);
                 let (len, _) =
                     encode_wire_frame(tx_id, stream_id, pork, 0, &msg, bundle_len, &mut wire_buf)
                         .unwrap();
@@ -1197,7 +1257,7 @@ mod tests {
         }
 
         // Phase 2 (`full_data_blocks + 2 <= pork <= 2 * full_data_blocks + 1`):
-        // degree-2 Hamiltonian chain over `0..crc_block`
+        // degree-2 Hamiltonian cycle over `0..=crc_block`
         let mut visited = [false; 9];
         let deg2_start = (full_data_blocks as u16) + 2;
         let deg2_end = (full_data_blocks as u16) * 2 + 1;
@@ -1217,7 +1277,7 @@ mod tests {
         );
 
         // Phase 3 (`2 * full_data_blocks + 2 <= pork <= 3 * full_data_blocks + 1`):
-        // degree-3 sliding-window chain
+        // full lap (`lap = 0`) of the degree-3 sliding-window Hamiltonian chain (`weight == 4`)
         let deg3_start = deg2_end + 1;
         let deg3_end = (full_data_blocks as u16) * 3 + 1;
         for pork in deg3_start..=deg3_end {
@@ -1226,20 +1286,22 @@ mod tests {
             assert!(m.test(k - 1), "Anchor bit must be set on Phase 3 packet");
         }
 
-        // Phase 4 (`pork > 3 * full_data_blocks + 1`): sparse cross-chord masks differ across nodes
+        // Phase 4 (`pork >= 3 * full_data_blocks + 2`): infinite alternating degree-2 (`weight == 3`)
+        // and degree-3 (`weight == 4`) multi-lap Hamiltonian chains differing across nodes
+        let tail_start = deg3_end + 1;
         let mut diff_count = 0usize;
-        for pork in (deg3_end + 1)..(deg3_end + 20) {
+        for i in 0..40u16 {
+            let pork = tail_start + i;
             let ma = derive_generator_mask(node_a, 42, pork, k, full_data_blocks);
             let mb = derive_generator_mask(node_b, 42, pork, k, full_data_blocks);
-            let wa = ma.weight(mask_words);
-            assert!((4..=5).contains(&wa));
-            assert!(ma.test(k - 1));
-            assert!(ma.test(full_data_blocks - 1));
+            let expected_weight = if (i & 1) == 0 { 3 } else { 4 };
+            assert_eq!(ma.weight(mask_words), expected_weight);
+            assert!(ma.test(k - 1), "Anchor bit must be set on Phase 4 packet");
             if ma != mb {
                 diff_count += 1;
             }
         }
-        assert!(diff_count >= 15);
+        assert!(diff_count >= 30, "diff_count: {}", diff_count);
     }
 
     #[test]

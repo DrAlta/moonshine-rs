@@ -2173,7 +2173,7 @@ mod tests {
         for t in 0..max_pork {
             for m in 0..4 {
                 let pork =
-                    crate::packet_header::gen_pork(node_ids[m], m as u32, t, full_data_blocks);
+                    crate::packet_header::gen_long_pork_seq(node_ids[m], m as u32, t, full_data_blocks);
                 let (frame_len, _) = encode_wire_frame(
                     node_ids[m],
                     m as u32,
