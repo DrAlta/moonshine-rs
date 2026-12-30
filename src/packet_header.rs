@@ -278,6 +278,62 @@ const fn splitmix64(state: &mut u64) -> u64 {
     z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
     z ^ (z >> 31)
 }
+/// Port of the original coprime-strided `gen_pork` sequence that uses `(tx_node_id, stream_id)`
+/// as a salt to bijectively mix the degree-2 Hamiltonian chain
+/// (`full_data_blocks + 2..=2 * full_data_blocks + 1`) and degree-3 sliding-window Hamiltonian chain
+/// (`2 * full_data_blocks + 2..=3 * full_data_blocks + 1`) together without singletons or `pork == 0`.
+#[inline]
+pub fn gen_short_pork_seg(tx_node_id: u64, stream_id: u32, t: u16, full_data_blocks: usize) -> u16 {
+    if full_data_blocks <= 1 {
+        return 1;
+    }
+
+    let deg2_base = full_data_blocks + 2;
+    let span = (2 * full_data_blocks).min((PORK_MASK as usize).saturating_sub(deg2_base) + 1);
+    if span <= 1 {
+        return deg2_base as u16;
+    }
+
+    let ti = t as usize;
+    if ti >= span {
+        let overflow = (deg2_base + span + (ti - span)) & (PORK_MASK as usize);
+        return overflow.max(1) as u16;
+    }
+
+    // Salt the affine permutation with `(tx_node_id, stream_id)` so each `(repeater, stream)` pair
+    // mixes degree-2 and degree-3 chain packets in a distinct, duplicate-free order over `0..span`.
+    let mut seed = tx_node_id ^ (stream_id as u64).rotate_left(17) ^ 0x9E37_79B9_7F4A_7C15;
+    let mut tx_stride = ((splitmix64(&mut seed) as usize) % span).max(1);
+    while gcd(tx_stride, span) != 1 {
+        tx_stride = (tx_stride % span) + 1;
+    }
+    let tx_offset = (splitmix64(&mut seed) as usize) % span;
+
+    // Split `idx` across the two chains with a per-chain coprime sub-stride so even adjacent
+    // steps jump across both chains and non-contiguous block neighborhoods.
+    let raw_idx = ti.wrapping_mul(tx_stride).wrapping_add(tx_offset) % span;
+    if raw_idx < full_data_blocks {
+        let mut s2 = seed ^ 0xA5A5_5A5A_1234_5678;
+        let mut stride2 = ((splitmix64(&mut s2) as usize) % full_data_blocks).max(1);
+        while gcd(stride2, full_data_blocks) != 1 {
+            stride2 = (stride2 % full_data_blocks) + 1;
+        }
+        let off2 = (splitmix64(&mut s2) as usize) % full_data_blocks;
+        let chain2_idx = raw_idx.wrapping_mul(stride2).wrapping_add(off2) % full_data_blocks;
+        (deg2_base + chain2_idx) as u16
+    } else {
+        let sub = raw_idx - full_data_blocks;
+        let mut s3 = seed ^ 0x5A5A_A5A5_8765_4321;
+        let mut stride3 = ((splitmix64(&mut s3) as usize) % full_data_blocks).max(1);
+        while gcd(stride3, full_data_blocks) != 1 {
+            stride3 = (stride3 % full_data_blocks) + 1;
+        }
+        let off3 = (splitmix64(&mut s3) as usize) % full_data_blocks;
+        let chain3_idx = sub.wrapping_mul(stride3).wrapping_add(off3) % full_data_blocks;
+        (deg2_base + full_data_blocks + chain3_idx) as u16
+    }
+}
+
 /// Generates a node- and stream-specific `pork` sequence that selects either **even** or **odd**
 /// anchored source block singletons (`2..=full_data_blocks + 1`) and mixes them into the start
 /// of the sequence alongside the coprime-strided degree-2 (`full_data_blocks + 2..=2 * full_data_blocks + 1`)
@@ -291,10 +347,11 @@ pub fn gen_long_pork_seq(tx_node_id: u64, stream_id: u32, t: u16, full_data_bloc
     let mut seed = tx_node_id ^ (stream_id as u64).rotate_left(17) ^ 0x9E37_79B9_7F4A_7C15;
     let parity = (splitmix64(&mut seed) as usize) & 1; // 0 = even blocks, 1 = odd blocks
     let singleton_count = (full_data_blocks + 1 - parity) / 2;
+    let lane0_count = singleton_count + 1; // includes `pork == 1` (`{crc_block, anchor_bit}`)
 
     let deg2_base = full_data_blocks + 2;
     let deg3_base = 2 * full_data_blocks + 2;
-    let front_span = singleton_count + 2 * full_data_blocks;
+    let front_span = lane0_count + 2 * full_data_blocks;
     let ti = t as usize;
 
     if ti >= front_span {
@@ -316,17 +373,20 @@ pub fn gen_long_pork_seq(tx_node_id: u64, stream_id: u32, t: u16, full_data_bloc
         step.wrapping_mul(stride).wrapping_add(offset) % span
     };
 
-    // Rotate 1 : 1 : 1 across (even/odd singleton, degree-2 chain, degree-3 chain) so even
-    // short bursts (`10..15` packets) contain both O(1) peel seeds AND graph-connecting edges.
+    // Rotate 1 : 1 : 1 across (`pork == 1` + even/odd singletons, degree-2 chain, degree-3 chain)
+    // so every burst includes the explicit CRC hub seed alongside O(1) peel seeds and chain edges.
     let round = ti / 3;
     let lane = ti % 3;
     let seed_s = seed ^ 0x1111_2222_3333_4444;
     let seed_d2 = seed ^ 0x5555_6666_7777_8888;
     let seed_d3 = seed ^ 0x9999_AAAA_BBBB_CCCC;
 
-    if lane == 0 && round < singleton_count {
-        let s_idx = strided_idx(round, singleton_count, seed_s);
-        let block_id = parity + s_idx * 2;
+    if lane == 0 && round < lane0_count {
+        let s_idx = strided_idx(round, lane0_count, seed_s);
+        if s_idx == 0 {
+            return 1;
+        }
+        let block_id = parity + (s_idx - 1) * 2;
         return ((2 + block_id) & (PORK_MASK as usize)) as u16;
     }
     if lane == 1 && round < full_data_blocks {
@@ -340,7 +400,7 @@ pub fn gen_long_pork_seq(tx_node_id: u64, stream_id: u32, t: u16, full_data_bloc
 
     // Drain remaining un-emitted packets from the top of `deg2` and `deg3` (`full_data_blocks - 1`
     // counting downward) so they never collide with upcoming `round` steps counting upward.
-    let emitted_s = (round + usize::from(lane > 0)).min(singleton_count);
+    let emitted_s = (round + usize::from(lane > 0)).min(lane0_count);
     let emitted_d2 = (round + usize::from(lane > 1)).min(full_data_blocks);
     let emitted_d3 = round.min(full_data_blocks);
     let rem_idx = ti - (emitted_s + emitted_d2 + emitted_d3);
